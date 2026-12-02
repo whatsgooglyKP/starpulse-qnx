@@ -1,0 +1,13 @@
+# C/C++ / QNX SDP 8.0 build outputs
+build/
+bin/
+*.o
+*.d
+*.elf
+
+# Live drive captures (real recordings only — never commit raw binaries)
+captures/*.bin
+
+# Editor / OS
+.vscode/
+.DS_Store
