@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- StarPulse mark: radar ring + pulse line, inside the 66dp adaptive-icon safe zone. -->
+<!-- StarPulse mark: pure monochrome black-and-white radar ring + pulse line. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -7,12 +7,12 @@
     android:viewportHeight="108">
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FF22D3EE"
+        android:strokeColor="#FFFFFFFF"
         android:strokeWidth="3"
         android:pathData="M54,30a24,24 0,1 1,0 48a24,24 0,1 1,0 -48z" />
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FF34D399"
+        android:strokeColor="#FFFFFFFF"
         android:strokeWidth="3.5"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
