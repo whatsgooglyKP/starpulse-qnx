@@ -320,17 +320,26 @@ private fun SettingsBar(
             OutlinedButton(
                 onClick = { onSave(host, key) },
                 enabled = dirty,
+                border = BorderStroke(1.dp, if (dirty) HudColors.Cyan else HudColors.PanelBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = Color.White,
+                    disabledContentColor = Color(0xFF8A94A6),
+                ),
                 modifier = Modifier.weight(1f),
-            ) { Text("Save") }
+            ) { Text("Save", fontWeight = FontWeight.Bold) }
             Button(
                 onClick = onToggle,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (streaming) HudColors.Red else HudColors.Green,
-                    contentColor = Color(0xFF041014),
+                    containerColor = if (streaming) HudColors.Red else HudColors.Cyan,
+                    contentColor = Color.White,
                 ),
                 modifier = Modifier.weight(1.4f),
             ) {
-                Text(if (streaming) "Stop Live Streaming" else "Start Live Streaming", fontWeight = FontWeight.Bold)
+                Text(
+                    if (streaming) "Stop Live Streaming" else "Start Live Streaming",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                )
             }
         }
     }
