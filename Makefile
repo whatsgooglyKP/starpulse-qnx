@@ -12,7 +12,7 @@ STARLINK_RM  := $(BIN_DIR)/starlink_rm
 JITTER_BENCH := $(BIN_DIR)/jitter_bench
 
 QNX_USER ?= root
-SSH_OPTS ?= -c aes128-ctr -m hmac-sha2-256
+SSH_OPTS ?= -c aes128-ctr -o MACs=hmac-sha2-256
 QNX_DEST ?= /tmp/starpulse
 
 .PHONY: all clean deploy

@@ -76,7 +76,7 @@ extern "C" int io_read(resmgr_context_t* ctp, io_read_t* msg, RESMGR_OCB_T* ocb)
 
     int nparts = 0;
     if (nbytes > 0) {
-        SETIOV(ctp->iov, buffer + ocb->offset, nbytes);
+        SETIOV(ctp->iov, const_cast<char*>(buffer + ocb->offset), nbytes);
         _IO_SET_READ_NBYTES(ctp, nbytes);
         ocb->offset += static_cast<off_t>(nbytes);
         nparts = 1;
