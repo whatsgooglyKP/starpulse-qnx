@@ -8,29 +8,26 @@ StarPulse QNX runs a C++17 microkernel stack on **QNX SDP 8.0** that fuses live 
 
 ```mermaid
 flowchart LR
-  Dish["Starlink Mini<br/>gRPC 192.168.100.1:9200"] --> SRM["starlink_rm<br/>/dev/starlink"]
-  Pixel["Pixel 10 GPS / IMU"] --> VRM["vehicle_rm<br/>/dev/vehicle"]
-  SRM -->|"MsgSend / Pulse"| BB["blackbox_d<br/>SCHED_FIFO"]
-  VRM -->|"MsgSend / Pulse"| BB
-  WD["watchdog_d"] -->|"heartbeat pulses"| SRM
-  WD -->|"heartbeat pulses"| VRM
-  WD -->|"heartbeat pulses"| BB
-  WD -.->|"millisecond restart"| SRM
-  WD -.->|"millisecond restart"| VRM
-  WD -.->|"millisecond restart"| BB
-  BB --> Cap["Zero-loss capture<br/>captures/*.bin"]
-  P2["Phase 2: Pixel 10 + Gemini Nano"] -.->|"offline incident summaries"| Cap
+  Dish["Starlink Mini<br/>gRPC 192.168.100.1:9200"] -->|"ssh -R 9200"| SRM["starlink_rm<br/>/dev/starlink"]
+  Pixel["Pixel 10 GPS / IMU<br/>UDP 10 Hz"] -->|"laptop_relay.py :9201"| VRM["vehicle_rm<br/>/dev/vehicle"]
+  SRM -->|"open/read = MsgSend"| OM["outage_monitor<br/>SCHED_FIFO 18, 250 ms timer pulse"]
+  VRM -->|"open/read = MsgSend"| OM
+  OM --> BB["Black box<br/>/tmp/starpulse_blackbox.jsonl"]
+  OM --> SL["slogger2"]
+  OM -->|"HTTP :9202 /starlink /vehicle /events /metrics"| Relay["laptop_relay.py :9202"]
+  Relay --> App["Pixel 10 app / browser HUD"]
 ```
 
 | Component | Path / policy | Role |
 | --- | --- | --- |
 | `starlink_rm` | `/dev/starlink` | QNX resource manager. A poller thread calls the dish's local gRPC API (`SpaceX.API.Device.Device/Handle`, `get_status`) over a zero-dependency C++17 HTTP/2 (h2c) + protobuf client and publishes live JSON. Reports `awaiting_live_dish` whenever the dish is unreachable. |
-| `vehicle_rm` | `/dev/vehicle` | Ingests live Pixel 10 GPS / IMU frames (coming next). |
-| `blackbox_d` | `SCHED_FIFO` | Fuses both feeds over native `MsgSend` / `MsgReceive`, records a zero-loss ring buffer, and timestamps with `ClockCycles()`. |
-| `watchdog_d` | pulse heartbeats | Restarts a killed service in milliseconds with zero dropped frames. |
+| `vehicle_rm` | `/dev/vehicle` | QNX resource manager. A UDP thread on `0.0.0.0:9201` ingests the Pixel 10's live 10 Hz GPS / IMU JSON frames, validates them, stamps the QNX receive time (`CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `ClockCycles()`), and publishes the latest frame. Reports `awaiting_pixel_telemetry` before the first frame and `stale_pixel_telemetry` after 5 s of silence. |
+| `outage_monitor` | `SCHED_FIFO` 18 | Real-time loop driven by a 250 ms `timer_create` + `SIGEV_PULSE` on a native channel (`MsgReceivePulse`). It reads both resource managers on every tick, measures `ClockCycles()` jitter, detects outages and road shocks, writes a fused JSONL black box plus `slogger2`, and serves an HTTP/1.1 JSON bridge on `:9202`. |
+| `scripts/laptop_relay.py` | Windows laptop | A zero-dependency relay. It forwards the Pixel's UDP `:9201` and HTTP `:9202` traffic from Wi-Fi to the VirtualBox host-only VM. |
+| `watchdog_d` | pulse heartbeats | Planned: restarts a killed service in milliseconds. |
 | Phase 2 companion | Pixel 10 + Gemini Nano | Offline, on-device incident summaries — decoupled from the real-time path. |
 
-Day 1 ships `starlink_rm` and `jitter_bench` so the QNX 8.0 toolchain, resource-manager path, and `ClockCycles()` determinism numbers can be verified immediately.
+`starlink_rm` has been verified live on QNX 8.0.0 x86_64 with a real Starlink Mini (`mini1_panda_prod2`, firmware `2026.11.12.mr91205`). `vehicle_rm` and `outage_monitor` complete the dish → QNX → Pixel loop.
 
 ## Build & run (QNX SDP 8.0 + VirtualBox on Windows)
 
@@ -75,6 +72,8 @@ make
 This produces:
 
 - `bin/starlink_rm` — resource manager for `/dev/starlink`
+- `bin/vehicle_rm` — resource manager for `/dev/vehicle` (Pixel 10 UDP ingest)
+- `bin/outage_monitor` — real-time outage detector, black box, and HTTP bridge (links `-lslog2`; use `make SLOG2=0` to drop slogger2)
 - `bin/jitter_bench` — `SCHED_FIFO` IPC + wakeup-jitter benchmark
 
 ### 3. Copy to the VM and run
@@ -118,6 +117,73 @@ When the dish is unreachable or a poll fails, it returns only:
 
 That is an explicit disconnected state, not placeholder telemetry. Protobuf field numbers come from the public `spacex/api/device/{device,dish,common}.proto` (see `src/starlink_rm/starlink_grpc.hpp`).
 
+## `vehicle_rm` — `/dev/vehicle`
+
+```sh
+on -u root ./vehicle_rm &                # mounts /dev/vehicle, UDP 0.0.0.0:9201
+./vehicle_rm --once --timeout-ms 10000   # wait for one real Pixel frame, print it (no mount)
+cat /dev/vehicle
+```
+
+Flags: `--port <udp>` (default `9201`), `--stale-ms <ms>` (default `5000`), `--once`, `--timeout-ms <ms>`, `--mirror <file>` (also writes the document to a file).
+
+Each datagram must be a single JSON object. The Pixel app sends the compact keys `seq`, `t_ms`, `mono_ns`, `fix`, `prov`, `lat`, `lon`, `spd_mps`, `spd_mph`, `brg_deg`, `alt_m`, `acc_m`, `fix_utc_ms`, `fix_age_ms`, `g`, `g_lon`, `g_lat`, `pitch_deg`, `roll_deg`, `yaw_deg`, and `yaw_rate_dps`. Friendly aliases such as `speed_mph`, `accel_g`, and `timestamp_ms` are also accepted. Values are copied verbatim into stable names (`speed_mph`, `accel_g`, `bearing_deg`, ...), and anything the phone didn't send is `null`. Each frame also gets `received_at_unix_ms`, `rx_clock_cycles`, `age_ms`, `packets_rx`, `packets_rejected`, `seq_gaps`, `rx_hz_1s`, and `g_peak_1s`, which is the peak of the real `g` values over the last second.
+
+| State | `/dev/vehicle` |
+| --- | --- |
+| No frame yet | `{"connected":false,"status":"awaiting_pixel_telemetry","port":9201}` |
+| No frame for more than 5 s | `{"connected":false,"status":"stale_pixel_telemetry",...,"last_frame":{...}}` |
+| Live | `{"connected":true,"status":"live",...}` |
+
+## `outage_monitor` — real-time detector, black box, HTTP bridge
+
+```sh
+on -u root ./outage_monitor &   # SCHED_FIFO 18, 250 ms pulse, HTTP :9202
+```
+
+Flags: `--http-port` (`9202`), `--log` (`/tmp/starpulse_blackbox.jsonl`), `--period-ms` (`250`), `--prio` (`18`), `--starlink` / `--vehicle` (document paths), `--shock-g` (`1.65`), `--shock-min-mph` (`3`, `0` = any speed), `--ticks <n>` (exit after n ticks and print metrics).
+
+The loop calls `ChannelCreate(0)`, then `ConnectAttach(_NTO_SIDE_CHANNEL)`, `SIGEV_PULSE_INIT` (priority 18), `timer_create(CLOCK_MONOTONIC)`, and `timer_settime` (250 ms), and then blocks in `MsgReceivePulse()`. On every pulse it stamps `ClockCycles()` and reads `/dev/starlink` and `/dev/vehicle` with `open`/`read`/`close`. Each of those reads is an `_IO_READ` message to the resource manager. It then records tick jitter (`|interval − 250 ms|`) and the loop latency from pulse to done.
+
+Incidents are edge-triggered: each fires once per occurrence and re-arms when the condition clears.
+
+| Event | Condition |
+| --- | --- |
+| `STARLINK_DROP` | dish `connected` goes true → false. This includes `starlink_rm` disappearing. |
+| `SKY_OBSTRUCTION` | `obstruction.currently_obstructed == true` |
+| `HIGH_PACKET_LOSS` | `pop_ping_drop_rate >= 0.25` |
+| `LATENCY_SPIKE` | `pop_ping_latency_ms >= 150` |
+| `ROAD_SHOCK_GFORCE` | Pixel `accel_g`, or its 1 s peak, `>= 1.65` while `speed_mph >= 3` |
+
+Each incident becomes one JSONL line that is appended and `fsync`'d to the black box. The line holds `event`, `detail`, `unix_ms`, `qnx_mono_ns`, `tick`, `tick_clock_cycles`, `tick_interval_us`, `tick_jitter_us`, `device_read_us`, and the full `starlink` and `vehicle` documents exactly as read. The latest 50 incidents stay in memory, and each one is also logged to `slogger2` (`slog2info -b starpulse_outage_monitor`).
+
+### HTTP bridge (`:9202`, CORS `*`, `application/json`)
+
+| Endpoint | Body |
+| --- | --- |
+| `GET /starlink` | The latest `/dev/starlink` document, plus verbatim top-level copies of `obstruction.currently_obstructed`, `fraction_obstructed`, `valid_s`, `time_obstructed`, `wedge_*`, and `gps.gps_sats` for the Pixel app |
+| `GET /vehicle` | The latest `/dev/vehicle` document |
+| `GET /events` | A JSON array of real black-box incidents (latest 50) |
+| `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, `starlink_connected`, `vehicle_connected`, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority` |
+| `GET /health` | `{"ok":true,"service":"starpulse_outage_monitor"}` |
+
+If a resource manager isn't running, its endpoint returns an explicit `{"connected":false,"status":"starlink_rm_unavailable",...}` (or `vehicle_rm_unavailable`).
+
+## Pixel 10 ↔ QNX over Wi-Fi: `scripts/laptop_relay.py`
+
+The VM is on the VirtualBox host-only network (`192.168.56.101`), and the phone is on the Starlink Wi-Fi. Run the relay on the laptop (Python 3, no dependencies). In the Pixel app, set the QNX host to the laptop's Wi-Fi IPv4 address (`ipconfig`).
+
+```bat
+python scripts\laptop_relay.py --qnx-ip 192.168.56.101
+```
+
+It forwards UDP `0.0.0.0:9201` → `192.168.56.101:9201` (to `vehicle_rm`) and TCP `0.0.0.0:9202` → `192.168.56.101:9202` (to `outage_monitor`), and prints traffic stats every 10 s. The firewall rules need to be added once, from an Administrator `cmd`:
+
+```bat
+netsh advfirewall firewall add rule name="StarPulse vehicle UDP 9201" dir=in action=allow protocol=UDP localport=9201
+netsh advfirewall firewall add rule name="StarPulse bridge HTTP 9202" dir=in action=allow protocol=TCP localport=9202
+```
+
 ## Evidence of QNX Use
 
 StarPulse QNX is written against the QNX Neutrino 8.0 microkernel — not a POSIX-only subset that could be rebuilt on Linux.
@@ -128,7 +194,10 @@ StarPulse QNX is written against the QNX Neutrino 8.0 microkernel — not a POSI
 | Resource manager | `<sys/iofunc.h>`, `<sys/dispatch.h>`, `<sys/neutrino.h>` | `dispatch_create()`, `iofunc_func_init()`, `iofunc_attr_init()`, `resmgr_attach()` (`/dev/starlink`), `dispatch_context_alloc()`, `dispatch_block()`, `dispatch_handler()`, `iofunc_read_verify()`, `_IO_READ_GET_NBYTES()`, `MsgReply()` + `_RESMGR_NOREPLY` from a per-OCB snapshot, `io_funcs.read` + `io_funcs.read64` + `io_funcs.close_ocb` / `iofunc_close_ocb_default()` | `src/starlink_rm/main.cpp` |
 | Networking (io-sock) | `<sys/socket.h>`, `<netinet/in.h>`, `<netdb.h>`, `<poll.h>` | `getaddrinfo()`, non-blocking `connect()` + `poll()`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `TCP_NODELAY`, `MSG_NOSIGNAL`; hand-written HTTP/2 framing, HPACK encoder, gRPC + protobuf codec (link `-lsocket`) | `src/starlink_rm/starlink_grpc.cpp`, `src/starlink_rm/proto_wire.hpp` |
 | Native IPC | `<sys/neutrino.h>`, `<sys/iomsg.h>` | `ChannelCreate()`, `ConnectAttach(..., _NTO_SIDE_CHANNEL, ...)`, `MsgSend()`, `MsgReceive()`, `MsgReply()`, `ConnectDetach()`, `ChannelDestroy()`, custom types above `_IO_MAX`, pulse codes from `_PULSE_CODE_MINAVAIL` | `src/common/ipc_protocol.hpp`, `src/bench/jitter_bench.cpp` |
-| Real-time scheduling | `<pthread.h>`, `<sched.h>` | `SCHED_FIFO`, `PTHREAD_EXPLICIT_SCHED`, `pthread_setschedparam()`, `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)` | `src/bench/jitter_bench.cpp`, later `blackbox_d` / `watchdog_d` |
+| Real-time scheduling | `<pthread.h>`, `<sched.h>` | `SCHED_FIFO`, `PTHREAD_EXPLICIT_SCHED`, `pthread_setschedparam()`, `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)` | `src/bench/jitter_bench.cpp`, `src/outage_monitor/main.cpp` |
+| Timer pulses | `<sys/neutrino.h>`, `<signal.h>`, `<time.h>` | `ChannelCreate(0)`, `ConnectAttach(_NTO_SIDE_CHANNEL)`, `SIGEV_PULSE_INIT`, `timer_create(CLOCK_MONOTONIC)`, `timer_settime()`, `MsgReceivePulse()`, `ClockCycles()` jitter per tick | `src/outage_monitor/main.cpp` |
+| System logging | `<sys/slog2.h>` | `slog2_register()`, `slog2c()` (link `-lslog2`) | `src/outage_monitor/main.cpp` |
+| Second resource manager | `<sys/iofunc.h>`, `<sys/dispatch.h>` | `resmgr_attach("/dev/vehicle")`, the same `MsgReply` + `_RESMGR_NOREPLY` per-OCB snapshot pattern, and a UDP ingest thread | `src/vehicle_rm/main.cpp` |
 
 Toolchain: `q++ -Vgcc_ntox86_64 -std=c++17` (QNX SDP 8.0). See the `Makefile`.
 

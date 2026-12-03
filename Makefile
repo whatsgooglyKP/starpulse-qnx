@@ -8,10 +8,23 @@ CXX      := q++
 CXXFLAGS := -Vgcc_ntox86_64 -std=gnu++17 -D_QNX_SOURCE -O2 -Wall -Wextra -Isrc/common
 # io-sock BSD sockets live in libsocket on QNX 8.0 (pthreads are in libc)
 STARLINK_RM_LIBS := -lsocket
+VEHICLE_RM_LIBS  := -lsocket
+# outage_monitor logs incidents to slogger2 (libslog2). Build with SLOG2=0
+# to drop the slogger2 dependency (stderr logging only).
+SLOG2 ?= 1
+ifeq ($(SLOG2),0)
+OUTAGE_MONITOR_DEFS := -DSTARPULSE_NO_SLOG2
+OUTAGE_MONITOR_LIBS := -lsocket
+else
+OUTAGE_MONITOR_DEFS :=
+OUTAGE_MONITOR_LIBS := -lsocket -lslog2
+endif
 
 BIN_DIR      := bin
 STARLINK_RM  := $(BIN_DIR)/starlink_rm
 JITTER_BENCH := $(BIN_DIR)/jitter_bench
+VEHICLE_RM   := $(BIN_DIR)/vehicle_rm
+OUTAGE_MONITOR := $(BIN_DIR)/outage_monitor
 
 QNX_USER ?= root
 SSH_OPTS ?= -c aes128-ctr -o MACs=hmac-sha2-256
@@ -19,7 +32,7 @@ QNX_DEST ?= /tmp/starpulse
 
 .PHONY: all clean deploy
 
-all: $(STARLINK_RM) $(JITTER_BENCH)
+all: $(JITTER_BENCH) $(STARLINK_RM) $(VEHICLE_RM) $(OUTAGE_MONITOR)
 
 $(BIN_DIR):
 ifeq ($(OS),Windows_NT)
@@ -38,12 +51,19 @@ $(STARLINK_RM): $(STARLINK_RM_SRCS) $(STARLINK_RM_HDRS) | $(BIN_DIR)
 $(JITTER_BENCH): src/bench/jitter_bench.cpp src/common/qnx_timing.hpp src/common/ipc_protocol.hpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ src/bench/jitter_bench.cpp
 
+$(VEHICLE_RM): src/vehicle_rm/main.cpp src/common/mini_json.hpp src/common/ipc_protocol.hpp | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ src/vehicle_rm/main.cpp $(VEHICLE_RM_LIBS)
+
+$(OUTAGE_MONITOR): src/outage_monitor/main.cpp src/common/mini_json.hpp src/common/qnx_timing.hpp \
+                   src/common/ipc_protocol.hpp | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(OUTAGE_MONITOR_DEFS) -o $@ src/outage_monitor/main.cpp $(OUTAGE_MONITOR_LIBS)
+
 deploy: all
 ifndef QNX_IP
 	$(error Set QNX_IP to the VM address from `mkqnximage --getip`, e.g. make deploy QNX_IP=192.168.56.101)
 endif
 	ssh $(SSH_OPTS) $(QNX_USER)@$(QNX_IP) "mkdir -p $(QNX_DEST)"
-	scp $(SSH_OPTS) $(STARLINK_RM) $(JITTER_BENCH) $(QNX_USER)@$(QNX_IP):$(QNX_DEST)/
+	scp $(SSH_OPTS) $(STARLINK_RM) $(JITTER_BENCH) $(VEHICLE_RM) $(OUTAGE_MONITOR) $(QNX_USER)@$(QNX_IP):$(QNX_DEST)/
 
 clean:
 ifeq ($(OS),Windows_NT)
