@@ -1,3 +1,10 @@
+#ifndef _QNX_SOURCE
+#define _QNX_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 // starlink_rm — QNX 8.0 resource manager mounting /dev/starlink
 //
 // Day 1: genuine resmgr skeleton with io_read. Until the live Starlink Mini

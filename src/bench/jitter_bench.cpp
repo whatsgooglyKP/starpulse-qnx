@@ -1,3 +1,10 @@
+#ifndef _QNX_SOURCE
+#define _QNX_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 // jitter_bench — Day 1 QNX 8.0 determinism benchmark
 //
 // Measures *real* on-target timing only:

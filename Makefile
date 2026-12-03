@@ -5,13 +5,14 @@
 # Deploy: make deploy QNX_IP=<address from mkqnximage --getip>
 
 CXX      := q++
-CXXFLAGS := -Vgcc_ntox86_64 -std=c++17 -O2 -Wall -Wextra -Isrc/common
+CXXFLAGS := -Vgcc_ntox86_64 -std=gnu++17 -D_QNX_SOURCE -O2 -Wall -Wextra -Isrc/common
 
 BIN_DIR      := bin
 STARLINK_RM  := $(BIN_DIR)/starlink_rm
 JITTER_BENCH := $(BIN_DIR)/jitter_bench
 
-QNX_USER ?= qnxuser
+QNX_USER ?= root
+SSH_OPTS ?= -c aes128-ctr -m hmac-sha2-256
 QNX_DEST ?= /tmp/starpulse
 
 .PHONY: all clean deploy
@@ -35,8 +36,8 @@ deploy: all
 ifndef QNX_IP
 	$(error Set QNX_IP to the VM address from `mkqnximage --getip`, e.g. make deploy QNX_IP=192.168.56.101)
 endif
-	ssh $(QNX_USER)@$(QNX_IP) "mkdir -p $(QNX_DEST)"
-	scp $(STARLINK_RM) $(JITTER_BENCH) $(QNX_USER)@$(QNX_IP):$(QNX_DEST)/
+	ssh $(SSH_OPTS) $(QNX_USER)@$(QNX_IP) "mkdir -p $(QNX_DEST)"
+	scp $(SSH_OPTS) $(STARLINK_RM) $(JITTER_BENCH) $(QNX_USER)@$(QNX_IP):$(QNX_DEST)/
 
 clean:
 ifeq ($(OS),Windows_NT)
