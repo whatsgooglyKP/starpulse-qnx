@@ -1,0 +1,124 @@
+# StarPulse QNX — Pixel 10 companion app (Android)
+
+Kotlin + Jetpack Compose dashboard for the StarPulse QNX outage and road-event black box. It runs on a **Google Pixel 10** (Android 15/16).
+
+* Reads the phone's **GPS and IMU hardware** and streams compact JSON frames at **10 Hz over UDP** to QNX `vehicle_rm` (`/dev/vehicle`) on port **9201**.
+* Polls QNX **`/dev/starlink`** over HTTP at **2 Hz** (`http://<host>:9202/starlink`) and shows ping, drop, DL/UL, obstruction, QNX poll µs, and a **12-wedge sky-obstruction radar**.
+* Runs the **Hybrid Outage Engine**. It fires on real outage or degradation and calls three structured tools: `log_outage_incident`, `classify_obstruction_wedge`, and `generate_driver_brief`. The brief is routed either to **Gemini Nano on the device** (offline, $0.00) or to a **cloud API** (online, with a key). Every routing decision is counted, and each incident is appended to `filesDir/starpulse_incidents.jsonl`.
+
+**All data comes from real hardware. The app contains no synthetic, mock, or seed telemetry.** When `/dev/starlink` isn't live, the UI shows `Awaiting live QNX / Starlink stream` with dashes (`—`). Before the GPS locks, it shows `Acquiring GPS fix…`.
+
+## Toolchain (pinned)
+
+| Item | Version |
+| --- | --- |
+| Gradle wrapper | 8.9 |
+| Android Gradle Plugin | 8.7.3 |
+| Kotlin + Compose compiler plugin | 2.1.21 |
+| Compose BOM | 2024.12.01 (Material 3) |
+| compileSdk / targetSdk / minSdk | 35 / 35 / 29 |
+| applicationId | `com.starpulse.qnx` |
+| Gemini Nano | `com.google.mlkit:genai-prompt:1.0.0-beta2` (ML Kit GenAI Prompt API on AICore) |
+| JDK | 17 or 21 (Android Studio's bundled JBR works) |
+
+> Why Kotlin 2.1 and not 2.0? The ML Kit GenAI artifacts are compiled with Kotlin 2.2 metadata. A Kotlin 2.0 compiler rejects that ("can read versions up to 2.1.0"), and Kotlin 2.1 reads it. `genai-prompt` beta3–beta5 require a Kotlin 2.3/2.4 stdlib, so beta2 is the newest one that fits AGP 8.7 / compileSdk 35. If Android Studio offers an AGP or Kotlin upgrade, **decline it**.
+
+## Project layout
+
+```
+android/
+├── settings.gradle.kts, build.gradle.kts, gradle.properties
+├── gradlew, gradlew.bat, gradle/wrapper/{gradle-wrapper.jar, gradle-wrapper.properties}
+└── app/
+    ├── build.gradle.kts
+    └── src/main/
+        ├── AndroidManifest.xml
+        ├── res/ (theme, strings, adaptive launcher icon)
+        └── java/com/starpulse/qnx/
+            ├── MainActivity.kt
+            ├── StarPulseViewModel.kt
+            ├── data/SettingsStore.kt                 QNX host IP + optional cloud key (SharedPreferences)
+            ├── sensors/VehicleTelemetryStreamer.kt   GPS/NETWORK location + accel/gyro/rotation -> UDP :9201
+            ├── network/QnxStarlinkClient.kt          HTTP poller for /dev/starlink JSON (:9202)
+            ├── ai/HybridOutageEngine.kt              trigger + tool pipeline + hybrid router + JSONL persistence
+            ├── ai/GeminiNanoClient.kt                ML Kit GenAI Prompt API (AICore / Gemini Nano)
+            ├── ai/CloudApiClient.kt                  OpenAI (sk-...) or Gemini API over HttpURLConnection
+            ├── ai/OutageModels.kt                    OutageIncident, ToolCallRecord, UsageMetrics
+            └── ui/{StarPulseScreen.kt, SkyObstructionRadar.kt, theme/Theme.kt}
+```
+
+## Build and install on the Pixel 10 (Windows)
+
+### 0. One-time phone setup
+1. On the Pixel 10, go to **Settings → About phone** and tap **Build number** 7 times.
+2. Go to **Settings → System → Developer options** and turn on **USB debugging**.
+3. Connect the phone with USB-C and accept the **Allow USB debugging?** prompt (tick "Always allow").
+
+### 1a. Android Studio (easiest)
+1. **File → Open…** `C:\Users\pinar\starpulse-qnx\android`
+2. Let Gradle sync finish. Decline any "AGP Upgrade Assistant" prompt.
+3. Pick **Pixel 10** in the device dropdown and press **Run ▶**.
+
+### 1b. Command line (`cmd`)
+```bat
+set "JAVA_HOME=C:\Program Files\Android\Android Studio\jbr"
+set "ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk"
+set "PATH=%JAVA_HOME%\bin;%ANDROID_HOME%\platform-tools;%PATH%"
+cd /d C:\Users\pinar\starpulse-qnx\android
+gradlew.bat assembleDebug
+adb devices
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+adb shell am start -n com.starpulse.qnx/.MainActivity
+```
+If Gradle reports `SDK location not found`, create `android\local.properties` containing
+`sdk.dir=C\:\\Users\\pinar\\AppData\\Local\\Android\\Sdk`. This file is git-ignored.
+
+### 2. First launch
+1. Tap **Start Live Streaming** and allow **Precise** location. The IMU starts right away. GPS shows `Acquiring GPS fix…` until it locks, which is fastest with a view of the sky.
+2. In **QNX bridge host IP**, enter the LAN IP of the machine running the StarPulse bridge (see below), then tap **Save**.
+3. The **Gemini Nano (AICore)** row shows `AVAILABLE`, `DOWNLOADABLE`/`DOWNLOADING` (the app starts the AICore download, so stay on Wi-Fi), or `UNAVAILABLE`. If it says unavailable, update **AICore** and **Private Compute Services** in the Play Store, then reopen the app. Until Nano is ready, on-device briefs use a deterministic template built from the same real incident fields, and they're labelled `On-device template (Nano not ready)`.
+4. Optional: paste an OpenAI (`sk-…`) or Gemini API key. When the phone has validated internet, briefs then go to the cloud with measured latency and token-based cost estimates.
+
+## Network topology and bridge contract
+
+The QNX VM is on a VirtualBox **host-only** network (`192.168.56.101`), so the phone can't reach it directly. The phone talks to the **Windows laptop** on the same Starlink Wi-Fi. A small bridge on the laptop relays traffic to and from the VM:
+
+```
+Pixel 10 --UDP 9201--> laptop bridge --> QNX vehicle_rm (/dev/vehicle)
+Pixel 10 <-HTTP 9202-- laptop bridge <-- QNX starlink_rm (/dev/starlink)
+```
+
+Find the laptop IP with `ipconfig` (Wireless LAN adapter Wi-Fi → IPv4 Address). Then open the Windows firewall from an **Administrator** `cmd`:
+```bat
+netsh advfirewall firewall add rule name="StarPulse vehicle UDP 9201" dir=in action=allow protocol=UDP localport=9201
+netsh advfirewall firewall add rule name="StarPulse starlink HTTP 9202" dir=in action=allow protocol=TCP localport=9202
+```
+
+### UDP → `:9201` (one JSON object per datagram, 10 Hz)
+| key | unit / meaning |
+| --- | --- |
+| `v`, `src`, `seq` | schema version (1), `"pixel"`, monotonically increasing counter |
+| `t_ms`, `mono_ns` | phone UTC epoch ms, phone `elapsedRealtimeNanos` |
+| `fix`, `prov` | has a location fix, `"gps"` or `"network"` |
+| `lat`, `lon`, `alt_m`, `acc_m` | degrees, metres, horizontal accuracy metres |
+| `spd_mps`, `spd_mph`, `brg_deg` | ground speed and course over ground |
+| `fix_utc_ms`, `fix_age_ms` | GNSS fix time (UTC) and its age |
+| `g`, `g_lon`, `g_lat` | linear-acceleration magnitude, longitudinal (+ = accelerating) and lateral (+ = rightward) g |
+| `pitch_deg`, `roll_deg`, `yaw_deg`, `yaw_rate_dps` | phone attitude from the rotation vector, gyro z rate |
+
+Any value the hardware hasn't produced yet is JSON `null`.
+
+### HTTP `GET :9202/starlink` → `/dev/starlink` JSON
+`connected`, `status`, `timestamp_ns`, `poll_latency_us`, `device_id`, `software_version`, `uptime_s`, `pop_ping_latency_ms`, `pop_ping_drop_rate` (0–1), `downlink_mbps`, `uplink_mbps`, `currently_obstructed`, `fraction_obstructed` (0–1), `valid_s`, `boresight_azimuth_deg`, `boresight_elevation_deg`, `wedge_fraction_obstructed` (12 floats, 0–1), `is_snr_above_noise_floor`.
+Today's Day-1 reply, `{"connected":false,"status":"awaiting_live_dish"}`, is handled and renders the awaiting state.
+
+Assumption: wedge `i` covers `[i·30°, i·30°+30°)` clockwise from north. This is what the radar draws and what `classify_obstruction_wedge` uses for labels (for example, wedge 1 is `NE (30°-60°)`). If the dish's convention turns out to be offset, change `HybridOutageEngine.wedgeLabel` and the radar's start angle.
+
+## Outage trigger and hybrid routing
+* **Trigger** (edge-detected, re-arms after 3 s healthy, 5 s cooldown): any of `connected` going true→false; `currently_obstructed == true`; `pop_ping_drop_rate >= 0.25`; `pop_ping_latency_ms >= 150`.
+* **Route:** no validated internet means a dead zone and goes to `ON_DEVICE_NANO`. Online with a key goes to `CLOUD_API`. Online without a key goes to `ON_DEVICE_NANO`, and the reason is logged. If the cloud call fails, the brief falls back on-device and the fallback is counted.
+* **Metrics:** `deadZoneTriggers`, `onlineTriggers`, `onDeviceNanoCalls` (and `nanoModelCalls`), `cloudApiCalls`, `avgNanoLatencyMs`, `avgCloudLatencyMs`, and `totalEstimatedCostUsd`. They're saved to `files/starpulse_usage_metrics.json`.
+* **Pull the black box** from a debug build:
+  ```bat
+  adb exec-out run-as com.starpulse.qnx cat files/starpulse_incidents.jsonl > incidents.jsonl
+  ```
