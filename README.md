@@ -24,7 +24,7 @@ flowchart LR
 
 | Component | Path / policy | Role |
 | --- | --- | --- |
-| `starlink_rm` | `/dev/starlink` | QNX resource manager. Polls the dish gRPC API and emits pulses on obstruction or dropout. Day 1 mounts the device and reports `awaiting_live_dish` until a real session is attached. |
+| `starlink_rm` | `/dev/starlink` | QNX resource manager. A poller thread calls the dish's local gRPC API (`SpaceX.API.Device.Device/Handle`, `get_status`) over a zero-dependency C++17 HTTP/2 (h2c) + protobuf client and publishes live JSON. Reports `awaiting_live_dish` whenever the dish is unreachable. |
 | `vehicle_rm` | `/dev/vehicle` | Ingests live Pixel 10 GPS / IMU frames (coming next). |
 | `blackbox_d` | `SCHED_FIFO` | Fuses both feeds over native `MsgSend` / `MsgReceive`, records a zero-loss ring buffer, and timestamps with `ClockCycles()`. |
 | `watchdog_d` | pulse heartbeats | Restarts a killed service in milliseconds with zero dropped frames. |
@@ -89,17 +89,34 @@ On the QNX target (root is required to attach `/dev/starlink` and to run `SCHED_
 ```sh
 cd /tmp/starpulse
 on -u root ./jitter_bench
-on -u root ./starlink_rm &
+./starlink_rm --once                       # one live poll, JSON to stdout (exit 0 = live)
+on -u root ./starlink_rm --interval-ms 500 &
 cat /dev/starlink
 ```
 
-Until a live Starlink Mini gRPC session is attached, `cat /dev/starlink` returns only:
+`starlink_rm` flags: `--host <ip>` (default `127.0.0.1`), `--port <port>` (default `9200`), `--interval-ms <ms>` (default `500`), `--once`.
 
-```json
-{"connected":false,"status":"awaiting_live_dish"}
+### Reaching the dish from the VM
+
+The VirtualBox host-only VM cannot route to the dish directly, so forward it from the laptop (which is on the Starlink Wi-Fi) with an SSH reverse tunnel, then poll `127.0.0.1:9200` inside QNX:
+
+```bat
+ssh -c aes128-ctr -o MACs=hmac-sha2-256 -R 9200:192.168.100.1:9200 root@192.168.56.101
 ```
 
-That is an explicit disconnected state, not placeholder telemetry.
+If the VM gets a bridged/NAT route to `192.168.100.1`, use `--host 192.168.100.1` instead.
+
+### `/dev/starlink` output
+
+When live, each read returns one JSON document decoded from the dish's real `DishGetStatusResponse`: `state`, `device_id`, `hardware_version`, `software_version`, `uptime_s`, `pop_ping_latency_ms`, `pop_ping_drop_rate`, `downlink_throughput_bps` / `uplink_throughput_bps` (+ Mbps), `boresight_azimuth_deg` / `boresight_elevation_deg`, `is_snr_above_noise_floor`, `is_snr_persistently_low`, `eth_speed_mbps`, `obstruction{...}`, `outage{...}`, `gps{...}`, active `alerts[]`, plus `poll_latency_us` measured on QNX.
+
+When the dish is unreachable or a poll fails, it returns only:
+
+```json
+{"connected":false,"status":"awaiting_live_dish","target":"127.0.0.1:9200"}
+```
+
+That is an explicit disconnected state, not placeholder telemetry. Protobuf field numbers come from the public `spacex/api/device/{device,dish,common}.proto` (see `src/starlink_rm/starlink_grpc.hpp`).
 
 ## Evidence of QNX Use
 
@@ -108,7 +125,8 @@ StarPulse QNX is written against the QNX Neutrino 8.0 microkernel — not a POSI
 | Area | Headers | APIs / primitives | Files |
 | --- | --- | --- | --- |
 | Cycle-accurate timing | `<sys/neutrino.h>`, `<sys/syspage.h>` | `ClockCycles()`, `SYSPAGE_ENTRY(qtime)->cycles_per_sec` | `src/common/qnx_timing.hpp`, `src/bench/jitter_bench.cpp` |
-| Resource manager | `<sys/iofunc.h>`, `<sys/dispatch.h>`, `<sys/neutrino.h>` | `dispatch_create()`, `iofunc_func_init()`, `iofunc_attr_init()`, `resmgr_attach()` (`/dev/starlink`), `dispatch_context_alloc()`, `dispatch_block()`, `dispatch_handler()`, `iofunc_read_verify()`, `_IO_READ_GET_NBYTES()`, `SETIOV()`, `_IO_SET_READ_NBYTES()`, `_RESMGR_NPARTS()`, `io_funcs.read` + `io_funcs.read64` | `src/starlink_rm/main.cpp` |
+| Resource manager | `<sys/iofunc.h>`, `<sys/dispatch.h>`, `<sys/neutrino.h>` | `dispatch_create()`, `iofunc_func_init()`, `iofunc_attr_init()`, `resmgr_attach()` (`/dev/starlink`), `dispatch_context_alloc()`, `dispatch_block()`, `dispatch_handler()`, `iofunc_read_verify()`, `_IO_READ_GET_NBYTES()`, `MsgReply()` + `_RESMGR_NOREPLY` from a per-OCB snapshot, `io_funcs.read` + `io_funcs.read64` + `io_funcs.close_ocb` / `iofunc_close_ocb_default()` | `src/starlink_rm/main.cpp` |
+| Networking (io-sock) | `<sys/socket.h>`, `<netinet/in.h>`, `<netdb.h>`, `<poll.h>` | `getaddrinfo()`, non-blocking `connect()` + `poll()`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `TCP_NODELAY`, `MSG_NOSIGNAL`; hand-written HTTP/2 framing, HPACK encoder, gRPC + protobuf codec (link `-lsocket`) | `src/starlink_rm/starlink_grpc.cpp`, `src/starlink_rm/proto_wire.hpp` |
 | Native IPC | `<sys/neutrino.h>`, `<sys/iomsg.h>` | `ChannelCreate()`, `ConnectAttach(..., _NTO_SIDE_CHANNEL, ...)`, `MsgSend()`, `MsgReceive()`, `MsgReply()`, `ConnectDetach()`, `ChannelDestroy()`, custom types above `_IO_MAX`, pulse codes from `_PULSE_CODE_MINAVAIL` | `src/common/ipc_protocol.hpp`, `src/bench/jitter_bench.cpp` |
 | Real-time scheduling | `<pthread.h>`, `<sched.h>` | `SCHED_FIFO`, `PTHREAD_EXPLICIT_SCHED`, `pthread_setschedparam()`, `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)` | `src/bench/jitter_bench.cpp`, later `blackbox_d` / `watchdog_d` |
 

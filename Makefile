@@ -6,6 +6,8 @@
 
 CXX      := q++
 CXXFLAGS := -Vgcc_ntox86_64 -std=gnu++17 -D_QNX_SOURCE -O2 -Wall -Wextra -Isrc/common
+# io-sock BSD sockets live in libsocket on QNX 8.0 (pthreads are in libc)
+STARLINK_RM_LIBS := -lsocket
 
 BIN_DIR      := bin
 STARLINK_RM  := $(BIN_DIR)/starlink_rm
@@ -26,8 +28,12 @@ else
 	@mkdir -p $(BIN_DIR)
 endif
 
-$(STARLINK_RM): src/starlink_rm/main.cpp src/common/qnx_timing.hpp src/common/ipc_protocol.hpp | $(BIN_DIR)
-	$(CXX) $(CXXFLAGS) -o $@ src/starlink_rm/main.cpp
+STARLINK_RM_SRCS := src/starlink_rm/main.cpp src/starlink_rm/starlink_grpc.cpp
+STARLINK_RM_HDRS := src/starlink_rm/starlink_grpc.hpp src/starlink_rm/proto_wire.hpp \
+                    src/common/qnx_timing.hpp src/common/ipc_protocol.hpp
+
+$(STARLINK_RM): $(STARLINK_RM_SRCS) $(STARLINK_RM_HDRS) | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ $(STARLINK_RM_SRCS) $(STARLINK_RM_LIBS)
 
 $(JITTER_BENCH): src/bench/jitter_bench.cpp src/common/qnx_timing.hpp src/common/ipc_protocol.hpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ src/bench/jitter_bench.cpp
