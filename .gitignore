@@ -11,3 +11,7 @@ captures/*.bin
 # Editor / OS
 .vscode/
 .DS_Store
+
+# Local drive captures written by scripts/laptop_relay.py (real frames; can be large)
+captures/
+__pycache__/

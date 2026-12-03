@@ -166,6 +166,8 @@ Each incident becomes one JSONL line that is appended and `fsync`'d to the black
 | `GET /events` | A JSON array of real black-box incidents (latest 50) |
 | `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, `starlink_connected`, `vehicle_connected`, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority` |
 | `GET /health` | `{"ok":true,"service":"starpulse_outage_monitor"}` |
+| `GET /`, `GET /index.html` | The embedded **Mission Control dashboard** (`text/html`, from `dashboard/index.html`) |
+| `GET /capture` | Real drive capture JSONL (`/tmp/starpulse_drive_capture.jsonl`, `application/x-ndjson`), one line per 4 Hz tick, written only while `/dev/starlink` or `/dev/vehicle` is live. `404` until the first live tick (`--capture <path>`, `--no-capture`) |
 
 If a resource manager isn't running, its endpoint returns an explicit `{"connected":false,"status":"starlink_rm_unavailable",...}` (or `vehicle_rm_unavailable`).
 
@@ -183,6 +185,14 @@ It forwards UDP `0.0.0.0:9201` → `192.168.56.101:9201` (to `vehicle_rm`) and T
 netsh advfirewall firewall add rule name="StarPulse vehicle UDP 9201" dir=in action=allow protocol=UDP localport=9201
 netsh advfirewall firewall add rule name="StarPulse bridge HTTP 9202" dir=in action=allow protocol=TCP localport=9202
 ```
+
+### Mission Control dashboard (`dashboard/index.html`)
+
+A single-file, zero-dependency (no CDN, no external fonts) black / white / Royal-Cerulean HUD that polls `/starlink`, `/vehicle`, `/metrics` and `/events` every 500 ms. It shows live speed, ping, down/up Mbps, sky obstruction, packet drop, G-force, GPS sats, `SCHED_FIFO` jitter, 60 s sparklines and the outage log, and shows `—` / `Awaiting QNX / Starlink` until real data arrives.
+
+- **Via the laptop relay (no QNX rebuild needed):** run `python scripts\laptop_relay.py --qnx-ip 192.168.56.101`, then open <http://127.0.0.1:9202/>. The relay serves `GET /` and `GET /index.html` from disk and forwards everything else to QNX unchanged.
+- **Native on QNX:** `dashboard/index.html` is embedded in `src/outage_monitor/dashboard_html.hpp`. After editing the HTML, run `python3 scripts/embed_dashboard.py` (and `--check` to verify) before `make`.
+- **Drive capture:** `outage_monitor` writes `/tmp/starpulse_drive_capture.jsonl` (served on `/capture`), and the relay writes `captures/drive_YYYYMMDD_HHMMSS.jsonl` (git-ignored; `--no-capture` to disable) from real Pixel UDP frames and live `/starlink` responses. The dashboard's **Download Capture** button fetches `/capture`, or exports the browser's own live ticks if it isn't available.
 
 ## Evidence of QNX Use
 

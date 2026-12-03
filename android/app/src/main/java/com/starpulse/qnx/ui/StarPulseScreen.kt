@@ -79,6 +79,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
     val vehicle by vm.vehicleStreamer.snapshot.collectAsStateWithLifecycle()
     val starlink by vm.starlinkClient.snapshot.collectAsStateWithLifecycle()
     val incidents by vm.engine.incidents.collectAsStateWithLifecycle()
+    val route by vm.route.collectAsStateWithLifecycle()
     val metrics by vm.engine.metrics.collectAsStateWithLifecycle()
     val online by vm.engine.online.collectAsStateWithLifecycle()
     val outageActive by vm.engine.outageActive.collectAsStateWithLifecycle()
@@ -153,6 +154,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         item { TelemetryCard(streaming, starlink, vehicle) }
         item { RadarCard(starlink, starlinkLive) }
         item { SpeedometerCard(vehicle) }
+        item { RouteTrailCard(trail = route, vehicle = vehicle, incidents = incidents, onClear = vm::clearRoute) }
         item { VehicleCard(streaming, vehicle) }
         item {
             AiRoutingCard(

@@ -34,11 +34,17 @@
 //   GET /events    JSON array of real black-box incidents (latest 50)
 //   GET /metrics   tick_count, p50_us/p95_us/max_us jitter, link states, ...
 //   GET /health    {"ok":true,"service":"starpulse_outage_monitor"}
+//   GET /, /index.html   embedded StarPulse Mission Control HUD (text/html),
+//                  polls the endpoints above from the browser
+//   GET /capture   real drive-capture JSONL (/tmp/starpulse_drive_capture.jsonl),
+//                  one line per 4 Hz tick, written only while /dev/starlink or
+//                  /dev/vehicle reports live data (404 until the first live tick)
 //
 // Usage:
 //   outage_monitor [--http-port 9202] [--log <path>] [--period-ms 250]
 //                  [--prio 18] [--starlink <path>] [--vehicle <path>]
 //                  [--shock-g 1.65] [--shock-min-mph 3] [--ticks <n>]
+//                  [--capture <path>] [--no-capture]
 
 #include <algorithm>
 #include <cerrno>
@@ -74,6 +80,7 @@
 #define STARPULSE_HAVE_SLOG2 1
 #endif
 
+#include "dashboard_html.hpp"
 #include "ipc_protocol.hpp"
 #include "mini_json.hpp"
 #include "qnx_timing.hpp"
@@ -95,6 +102,8 @@ struct Config {
     double drop_rate_threshold = 0.25;
     double latency_threshold_ms = 150.0;
     unsigned long ticks = 0;  // 0 = run forever
+    std::string capture_path = "/tmp/starpulse_drive_capture.jsonl";
+    bool capture_enabled = true;
 };
 
 Config g_cfg;
@@ -102,6 +111,7 @@ Config g_cfg;
 constexpr std::size_t kMaxEvents = 50;
 constexpr std::size_t kStatsWindow = 4096;
 constexpr std::size_t kMaxDeviceBytes = 64 * 1024;
+constexpr std::uint64_t kCaptureMaxBytes = 32ULL * 1024 * 1024;  // rotate to <path>.prev
 
 // ------------------------------------------------------------------ logging
 
@@ -164,6 +174,9 @@ struct Shared {
     int sched_policy = -1;
     int sched_prio = -1;
     int chid = -1;
+    std::uint64_t capture_bytes = 0;   // bytes committed to the current capture file
+    std::uint64_t capture_lines = 0;   // live ticks recorded since start
+    std::uint64_t capture_errors = 0;
 };
 
 pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -452,6 +465,79 @@ void detect(const TickInfo& t, const DishView& d, const VehicleView& v, const st
     g_edges.shock_active = shock;
 }
 
+// ------------------------------------------------------------------ drive capture
+
+int g_capture_fd = -1;
+
+void capture_open() {
+    if (!g_cfg.capture_enabled) return;
+    g_capture_fd = open(g_cfg.capture_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (g_capture_fd < 0) {
+        std::fprintf(stderr, "outage_monitor: cannot open drive capture %s: %s\n",
+                     g_cfg.capture_path.c_str(), std::strerror(errno));
+        return;
+    }
+    struct stat st;
+    std::memset(&st, 0, sizeof(st));
+    if (fstat(g_capture_fd, &st) == 0 && st.st_size > 0) {
+        pthread_mutex_lock(&g_mutex);
+        g_shared.capture_bytes = static_cast<std::uint64_t>(st.st_size);
+        pthread_mutex_unlock(&g_mutex);
+    }
+}
+
+// One JSONL line per tick, ONLY when /dev/starlink or /dev/vehicle currently
+// reports connected:true. The documents are the real device reads, verbatim;
+// an offline source is recorded as null. Nothing is written while both are
+// offline, so the file never contains placeholder data.
+void capture_tick(const TickInfo& t, bool dish_live, const std::string& dish_doc, bool veh_live,
+                  const std::string& veh_doc) {
+    if (g_capture_fd < 0 || (!dish_live && !veh_live)) return;
+    if ((dish_live && dish_doc.find('\n') != std::string::npos) ||
+        (veh_live && veh_doc.find('\n') != std::string::npos)) {
+        return;  // never break the one-line-per-tick framing
+    }
+    std::string line;
+    line.reserve(dish_doc.size() + veh_doc.size() + 160);
+    line += "{\"capture\":\"starpulse_drive\",\"unix_ms\":" + js::num_i64(t.unix_ms);
+    line += ",\"qnx_mono_ns\":" + js::num_u64(t.mono);
+    line += ",\"tick\":" + js::num_u64(t.tick);
+    line += ",\"starlink\":" + (dish_live ? dish_doc : std::string("null"));
+    line += ",\"vehicle\":" + (veh_live ? veh_doc : std::string("null"));
+    line += "}\n";
+
+    pthread_mutex_lock(&g_mutex);
+    std::size_t off = 0;
+    while (off < line.size()) {
+        const ssize_t w = write(g_capture_fd, line.data() + off, line.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += static_cast<std::size_t>(w);
+    }
+    if (off == line.size()) {
+        g_shared.capture_bytes += off;
+        ++g_shared.capture_lines;
+    } else {
+        ++g_shared.capture_errors;
+        // Drop a partial line so the file stays valid JSONL.
+        if (off > 0 && ftruncate(g_capture_fd, static_cast<off_t>(g_shared.capture_bytes)) != 0) {
+            ++g_shared.capture_errors;
+        }
+    }
+    if (g_shared.capture_bytes >= kCaptureMaxBytes) {
+        close(g_capture_fd);
+        const std::string prev = g_cfg.capture_path + ".prev";
+        if (rename(g_cfg.capture_path.c_str(), prev.c_str()) != 0) {
+            unlink(g_cfg.capture_path.c_str());
+        }
+        g_capture_fd = open(g_cfg.capture_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+        g_shared.capture_bytes = 0;
+    } else if (g_shared.capture_lines % 8 == 0) {
+        fsync(g_capture_fd);
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
 // ------------------------------------------------------------------ HTTP bridge
 
 tmg::Stats stats_of(const std::vector<double>& ring) {
@@ -484,6 +570,12 @@ std::string metrics_json() {
     o += ",\"blackbox_path\":";
     js::append_escaped(o, g_cfg.log_path);
     o += ",\"blackbox_write_errors\":" + js::num_u64(s.blackbox_write_errors);
+    o += ",\"capture_path\":";
+    js::append_escaped(o, g_cfg.capture_path);
+    o += ",\"capture_enabled\":" + std::string(g_cfg.capture_enabled && g_capture_fd >= 0 ? "true" : "false");
+    o += ",\"capture_bytes\":" + js::num_u64(s.capture_bytes);
+    o += ",\"capture_lines\":" + js::num_u64(s.capture_lines);
+    o += ",\"capture_write_errors\":" + js::num_u64(s.capture_errors);
     o += ",\"sched_policy\":";
     o += s.sched_policy == SCHED_FIFO ? "\"SCHED_FIFO\"" : (s.sched_policy == SCHED_RR ? "\"SCHED_RR\"" : "\"other\"");
     o += ",\"sched_priority\":" + std::to_string(s.sched_prio);
@@ -524,9 +616,12 @@ void send_all(int fd, const std::string& s) {
     }
 }
 
-void respond(int fd, int code, const char* reason, const std::string& body, bool head) {
+void respond_ct(int fd, int code, const char* reason, const char* ctype, const std::string& body,
+                bool head) {
     std::string h = "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n";
-    h += "Content-Type: application/json\r\n";
+    h += "Content-Type: ";
+    h += ctype;
+    h += "\r\n";
     h += "Access-Control-Allow-Origin: *\r\n";
     h += "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
     h += "Access-Control-Allow-Headers: *\r\n";
@@ -535,6 +630,56 @@ void respond(int fd, int code, const char* reason, const std::string& body, bool
     h += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
     if (!head) h += body;
     send_all(fd, h);
+}
+
+void respond(int fd, int code, const char* reason, const std::string& body, bool head) {
+    respond_ct(fd, code, reason, "application/json", body, head);
+}
+
+// Stream the committed part of the drive capture file (never loaded whole
+// into memory: it can be tens of MB after a long drive).
+void respond_capture(int fd, bool head) {
+    int rfd = -1;
+    std::uint64_t size = 0;
+    pthread_mutex_lock(&g_mutex);  // capture_tick() rotates under this lock
+    if (g_cfg.capture_enabled) {
+        rfd = open(g_cfg.capture_path.c_str(), O_RDONLY);
+        size = g_shared.capture_bytes;
+        struct stat st;
+        std::memset(&st, 0, sizeof(st));
+        if (rfd >= 0 && fstat(rfd, &st) == 0 && static_cast<std::uint64_t>(st.st_size) < size) {
+            size = static_cast<std::uint64_t>(st.st_size);
+        }
+    }
+    pthread_mutex_unlock(&g_mutex);
+    if (rfd < 0 || size == 0) {
+        if (rfd >= 0) close(rfd);
+        respond(fd, 404, "Not Found",
+                "{\"error\":\"no_capture_yet\",\"detail\":\"no live /dev/starlink or /dev/vehicle tick recorded\"}",
+                head);
+        return;
+    }
+    std::string h = "HTTP/1.1 200 OK\r\n";
+    h += "Content-Type: application/x-ndjson\r\n";
+    h += "Content-Disposition: attachment; filename=\"starpulse_drive_capture.jsonl\"\r\n";
+    h += "Access-Control-Allow-Origin: *\r\n";
+    h += "Cache-Control: no-store\r\n";
+    h += "Connection: close\r\n";
+    h += "Content-Length: " + std::to_string(size) + "\r\n\r\n";
+    send_all(fd, h);
+    if (!head) {
+        char buf[8192];
+        std::uint64_t left = size;
+        while (left > 0) {
+            const std::size_t want = left < sizeof(buf) ? static_cast<std::size_t>(left) : sizeof(buf);
+            const ssize_t n = read(rfd, buf, want);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            send_all(fd, std::string(buf, static_cast<std::size_t>(n)));
+            left -= static_cast<std::uint64_t>(n);
+        }
+    }
+    close(rfd);
 }
 
 void* http_conn_main(void* arg) {
@@ -584,15 +729,15 @@ void* http_conn_main(void* arg) {
         respond(fd, 200, "OK", metrics_json(), head);
     } else if (path == "/health") {
         respond(fd, 200, "OK", "{\"ok\":true,\"service\":\"starpulse_outage_monitor\"}", head);
-    } else if (path == "/" || path.empty()) {
-        respond(fd, 200, "OK",
-                "{\"service\":\"starpulse_outage_monitor\",\"endpoints\":[\"/starlink\",\"/vehicle\","
-                "\"/events\",\"/metrics\",\"/health\"]}",
-                head);
+    } else if (path == "/capture") {
+        respond_capture(fd, head);
+    } else if (path == "/" || path == "/index.html" || path.empty()) {
+        respond_ct(fd, 200, "OK", "text/html; charset=utf-8", std::string(starpulse::kDashboardHtml),
+                   head);
     } else {
         respond(fd, 404, "Not Found",
-                "{\"error\":\"not_found\",\"endpoints\":[\"/starlink\",\"/vehicle\",\"/events\","
-                "\"/metrics\",\"/health\"]}",
+                "{\"error\":\"not_found\",\"endpoints\":[\"/\",\"/starlink\",\"/vehicle\",\"/events\","
+                "\"/metrics\",\"/health\",\"/capture\"]}",
                 head);
     }
     shutdown(fd, SHUT_WR);
@@ -649,7 +794,7 @@ void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s [--http-port <port>] [--log <path>] [--period-ms <ms>] [--prio <n>]\n"
                  "          [--starlink <path>] [--vehicle <path>] [--shock-g <g>]\n"
-                 "          [--shock-min-mph <mph>] [--ticks <n>]\n"
+                 "          [--shock-min-mph <mph>] [--ticks <n>] [--capture <path>] [--no-capture]\n"
                  "  --http-port      HTTP bridge port (default 9202)\n"
                  "  --log            black-box JSONL path (default /tmp/starpulse_blackbox.jsonl)\n"
                  "  --period-ms      timer pulse period (default 250)\n"
@@ -658,7 +803,9 @@ void usage(const char* argv0) {
                  "  --vehicle        vehicle document path (default /dev/vehicle)\n"
                  "  --shock-g        ROAD_SHOCK_GFORCE threshold (default 1.65)\n"
                  "  --shock-min-mph  minimum speed for a road shock, 0 = any (default 3)\n"
-                 "  --ticks          exit after n ticks (default 0 = run forever)\n",
+                 "  --ticks          exit after n ticks (default 0 = run forever)\n"
+                 "  --capture        live drive-capture JSONL path (default /tmp/starpulse_drive_capture.jsonl)\n"
+                 "  --no-capture     disable the drive capture and GET /capture\n",
                  argv0);
 }
 
@@ -702,6 +849,12 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             const char* v = need("--log");
             if (v == nullptr) return false;
             cfg.log_path = v;
+        } else if (a == "--capture") {
+            const char* v = need("--capture");
+            if (v == nullptr) return false;
+            cfg.capture_path = v;
+        } else if (a == "--no-capture") {
+            cfg.capture_enabled = false;
         } else if (a == "--period-ms") {
             if (!as_long(need("--period-ms"), 10, 60000, x)) return false;
             cfg.period_ms = x;
@@ -750,6 +903,8 @@ int main(int argc, char** argv) {
         sp_log(true, "cannot open black box %s: %s (incidents stay in memory)",
              g_cfg.log_path.c_str(), std::strerror(errno));
     }
+
+    capture_open();
 
     g_shared.starlink_doc = unavailable_doc("awaiting_first_tick", g_cfg.starlink_path, "");
     g_shared.vehicle_doc = unavailable_doc("awaiting_first_tick", g_cfg.vehicle_path, "");
@@ -871,6 +1026,7 @@ int main(int argc, char** argv) {
         pthread_mutex_unlock(&g_mutex);
 
         detect(t, dv, vv, dish_doc, veh_doc);
+        capture_tick(t, dv.readable && dv.connected, served_dish, vv.readable && vv.connected, veh_doc);
 
         const double loop_us = tmg::cycles_to_us(ClockCycles() - t.cycles);
         pthread_mutex_lock(&g_mutex);
@@ -888,6 +1044,7 @@ int main(int argc, char** argv) {
             ConnectDetach(coid);
             ChannelDestroy(chid);
             if (g_blackbox_fd >= 0) close(g_blackbox_fd);
+            if (g_capture_fd >= 0) close(g_capture_fd);
             return EXIT_SUCCESS;
         }
     }

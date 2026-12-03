@@ -54,7 +54,7 @@ $(JITTER_BENCH): src/bench/jitter_bench.cpp src/common/qnx_timing.hpp src/common
 $(VEHICLE_RM): src/vehicle_rm/main.cpp src/common/mini_json.hpp src/common/ipc_protocol.hpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ src/vehicle_rm/main.cpp $(VEHICLE_RM_LIBS)
 
-$(OUTAGE_MONITOR): src/outage_monitor/main.cpp src/common/mini_json.hpp src/common/qnx_timing.hpp \
+$(OUTAGE_MONITOR): src/outage_monitor/main.cpp src/outage_monitor/dashboard_html.hpp src/common/mini_json.hpp src/common/qnx_timing.hpp \
                    src/common/ipc_protocol.hpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(OUTAGE_MONITOR_DEFS) -o $@ src/outage_monitor/main.cpp $(OUTAGE_MONITOR_LIBS)
 
