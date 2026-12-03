@@ -4,6 +4,14 @@ Deterministic Software-Defined Vehicle black-box for the **QNX Global Hackathon 
 
 StarPulse QNX runs a C++17 microkernel stack on **QNX SDP 8.0** that fuses live **Starlink Mini** dish diagnostics with **Pixel 10** vehicle motion, logs a zero-loss ring buffer through dead zones, and measures real scheduling jitter in microseconds. No synthetic, mock, or seed telemetry — every number comes from live hardware or a later replay of a real capture.
 
+## Codelab / Tutorial
+
+New to QNX resource managers, or reviewing this entry for the [QNX Global Hackathon](https://qnx.devpost.com/) **Best Codelab / Tutorial** prize? Walk the whole stack in about 30–45 minutes, with every command and number taken from this repo and a real QNX 8.0 target:
+
+**[Build a Deterministic Vehicle Satellite Black Box on QNX 8.0 (`StarPulse QNX`)](docs/CODELAB.md)**
+
+The guide covers `jitter_bench`, `/dev/starlink`, `/dev/vehicle`, the `SCHED_FIFO` outage monitor, the laptop relay, and the Pixel 10 companion — including the gotchas we actually hit on the road.
+
 ## Architecture
 
 ```mermaid
