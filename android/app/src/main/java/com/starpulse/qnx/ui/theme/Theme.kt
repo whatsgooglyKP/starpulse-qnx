@@ -17,7 +17,7 @@ object HudColors {
     val Cyan = Color(0xFF1A73E8)       // Royal-Cerulean Google Blue
     val Green = Color(0xFF1A73E8)      // Royal-Cerulean Google Blue (live/nominal)
     val Amber = Color(0xFF8AB4F8)      // Soft Cerulean accent
-    val Red = Color(0xFFEA4335)        // Alert / Stop red
+    val Red = Color(0xFF8AB4F8)        // Ice-Cerulean highlight (zero red anywhere)
     val Violet = Color(0xFF4285F4)     // Bright Google Blue
     val TextPrimary = Color(0xFFFFFFFF)
     val TextMuted = Color(0xFFD0D7E2)
@@ -37,8 +37,8 @@ private val HudScheme = darkColorScheme(
     surfaceVariant = Color(0xFF0A0E14),
     onSurfaceVariant = HudColors.TextMuted,
     outline = HudColors.PanelBorder,
-    error = HudColors.Red,
-    onError = Color.White,
+    error = HudColors.Amber,
+    onError = Color.Black,
 )
 
 private val SpaceXTypography = Typography().let { base ->

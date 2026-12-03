@@ -329,8 +329,9 @@ private fun SettingsBar(
             ) { Text("Save", fontWeight = FontWeight.Bold) }
             Button(
                 onClick = onToggle,
+                border = if (streaming) BorderStroke(1.5.dp, Color.White) else null,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (streaming) HudColors.Red else HudColors.Cyan,
+                    containerColor = if (streaming) Color.Black else HudColors.Cyan,
                     contentColor = Color.White,
                 ),
                 modifier = Modifier.weight(1.4f),
