@@ -4,6 +4,7 @@ Kotlin + Jetpack Compose dashboard for the StarPulse QNX outage and road-event b
 
 * Reads the phone's **GPS and IMU hardware** and streams compact JSON frames at **10 Hz over UDP** to QNX `vehicle_rm` (`/dev/vehicle`) on port **9201**.
 * Polls QNX **`/dev/starlink`** over HTTP at **2 Hz** (`http://<host>:9202/starlink`) and shows ping, drop, DL/UL, obstruction, QNX poll µs, and a **12-wedge sky-obstruction radar**.
+* Draws a monochrome **2005 Toyota Camry-style 0–140 MPH speedometer** under the radar. The needle is driven by a real **GPS + IMU speed fusion** (no mock numbers); it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives.
 * Runs the **Hybrid Outage Engine**. It fires on real outage or degradation and calls three structured tools: `log_outage_incident`, `classify_obstruction_wedge`, and `generate_driver_brief`. The brief is routed either to **Gemini Nano on the device** (offline, $0.00) or to a **cloud API** (online, with a key). Every routing decision is counted, and each incident is appended to `filesDir/starpulse_incidents.jsonl`.
 
 **All data comes from real hardware. The app contains no synthetic, mock, or seed telemetry.** When `/dev/starlink` isn't live, the UI shows `Awaiting live QNX / Starlink stream` with dashes (`—`). Before the GPS locks, it shows `Acquiring GPS fix…`.
@@ -44,7 +45,7 @@ android/
             ├── ai/GeminiNanoClient.kt                ML Kit GenAI Prompt API (AICore / Gemini Nano)
             ├── ai/CloudApiClient.kt                  OpenAI (sk-...) or Gemini API over HttpURLConnection
             ├── ai/OutageModels.kt                    OutageIncident, ToolCallRecord, UsageMetrics
-            └── ui/{StarPulseScreen.kt, SkyObstructionRadar.kt, theme/Theme.kt}
+            └── ui/{StarPulseScreen.kt, SkyObstructionRadar.kt, CamrySpeedometer.kt, theme/Theme.kt}
 ```
 
 ## Build and install on the Pixel 10 (Windows)

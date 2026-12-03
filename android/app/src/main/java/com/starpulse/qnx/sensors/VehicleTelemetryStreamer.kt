@@ -31,7 +31,9 @@ import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -81,8 +83,10 @@ data class VehicleSnapshot(
  * Reads the Pixel 10's real GNSS + IMU hardware and streams compact JSON frames at 10 Hz
  * over UDP to the QNX `vehicle_rm` (/dev/vehicle) ingest port, default 9201.
  *
- * Nothing here is simulated: if a sensor is missing or a fix hasn't arrived, the
- * corresponding JSON field is `null`.
+ * Speed is a GPS + IMU fusion of real hardware only: `speedMps` stays `null` until a real
+ * GPS speed has arrived (and whenever `hasFix` is false). Between GPS ticks, longitudinal
+ * linear acceleration is integrated so the speedometer needle reacts immediately to
+ * acceleration and braking. Nothing here is simulated.
  */
 class VehicleTelemetryStreamer(
     context: Context,
@@ -111,6 +115,16 @@ class VehicleTelemetryStreamer(
     private var hasRotation = false
     private var lastGpsFixElapsedNs = 0L
 
+    // GPS + IMU speed fusion (main looper only). All of this is real hardware; no mocks.
+    private var useLinearAcceleration = false
+    private var lastGpsSpeedMps: Float? = null
+    private var lastGpsSpeedElapsedNs = 0L
+    private var fusedSpeedMps: Float? = null
+    private var lastFusionImuNs = 0L
+    private var lastSpeedPublishNs = 0L
+    private var lastForwardAccelMps2 = 0f
+    private var lastLinearMagMps2 = 0f
+
     // ------------------------------------------------------------------ lifecycle
 
     fun hasLocationPermission(): Boolean =
@@ -129,12 +143,17 @@ class VehicleTelemetryStreamer(
         targetHost = qnxHost
         gravityInitialized = false
         hasRotation = false
+        resetSpeedFusion()
 
         if (hasLocationPermission()) {
             val looper = Looper.getMainLooper()
             if (locationManager.allProviders.contains(LocationManager.GPS_PROVIDER)) {
                 locationManager.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER, GPS_INTERVAL_MS, 0f, locationListener, looper
+                    LocationManager.GPS_PROVIDER,
+                    GPS_MIN_TIME_MS,
+                    GPS_MIN_DISTANCE_M,
+                    locationListener,
+                    looper,
                 )
             }
             if (locationManager.allProviders.contains(LocationManager.NETWORK_PROVIDER)) {
@@ -147,16 +166,19 @@ class VehicleTelemetryStreamer(
         val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         val gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         val rotation = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        listOfNotNull(accel, gyro, rotation).forEach {
+        val linear = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        useLinearAcceleration = linear != null
+        listOfNotNull(accel, gyro, rotation, linear).forEach {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
 
         _snapshot.update {
             it.copy(
                 streaming = true,
-                imuAvailable = accel != null,
+                imuAvailable = accel != null || linear != null,
                 udpTarget = qnxHost?.let { h -> "$h:$VEHICLE_UDP_PORT" },
                 lastSendError = null,
+                speedMps = null,
             )
         }
         sendJob = scope.launch(Dispatchers.IO) { sendLoop() }
@@ -172,7 +194,18 @@ class VehicleTelemetryStreamer(
         sendJob = null
         runCatching { locationManager.removeUpdates(locationListener) }
         sensorManager.unregisterListener(this)
-        _snapshot.update { it.copy(streaming = false) }
+        resetSpeedFusion()
+        _snapshot.update { it.copy(streaming = false, speedMps = null) }
+    }
+
+    private fun resetSpeedFusion() {
+        lastGpsSpeedMps = null
+        lastGpsSpeedElapsedNs = 0L
+        fusedSpeedMps = null
+        lastFusionImuNs = 0L
+        lastSpeedPublishNs = 0L
+        lastForwardAccelMps2 = 0f
+        lastLinearMagMps2 = 0f
     }
 
     // ------------------------------------------------------------------ location
@@ -194,16 +227,23 @@ class VehicleTelemetryStreamer(
             // A real GPS fix is fresh: ignore the coarser network fix.
             return
         }
+
+        // Only a real GPS speed anchors the fusion. Network speed is never used, and
+        // speedMps stays null until a GPS speed has arrived at least once.
+        if (isGps && location.hasSpeed()) {
+            reanchorFromGps(location.speed, location.elapsedRealtimeNanos)
+        }
+
         _snapshot.update {
             it.copy(
                 hasFix = true,
                 locationProvider = location.provider,
                 latitude = location.latitude,
                 longitude = location.longitude,
-                speedMps = if (location.hasSpeed()) location.speed else null,
-                bearingDeg = if (location.hasBearing()) location.bearing else null,
-                altitudeM = if (location.hasAltitude()) location.altitude else null,
-                accuracyM = if (location.hasAccuracy()) location.accuracy else null,
+                speedMps = fusedSpeedMps,
+                bearingDeg = if (location.hasBearing()) location.bearing else it.bearingDeg,
+                altitudeM = if (location.hasAltitude()) location.altitude else it.altitudeM,
+                accuracyM = if (location.hasAccuracy()) location.accuracy else it.accuracyM,
                 fixUtcMs = location.time,
                 fixElapsedNs = location.elapsedRealtimeNanos,
             )
@@ -230,7 +270,27 @@ class VehicleTelemetryStreamer(
                 _snapshot.update { it.copy(yawRateDps = yawRate) }
             }
 
-            Sensor.TYPE_ACCELEROMETER -> onAccelerometer(event.values)
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                val lin = event.values
+                val mag = sqrt(lin[0] * lin[0] + lin[1] * lin[1] + lin[2] * lin[2])
+                integrateForwardSpeed(projectForwardAccel(lin), mag, SystemClock.elapsedRealtimeNanos())
+            }
+
+            Sensor.TYPE_ACCELEROMETER -> {
+                onAccelerometer(event.values)
+                if (!useLinearAcceleration) {
+                    val mag = sqrt(
+                        linearDevice[0] * linearDevice[0] +
+                            linearDevice[1] * linearDevice[1] +
+                            linearDevice[2] * linearDevice[2]
+                    )
+                    integrateForwardSpeed(
+                        projectForwardAccel(linearDevice),
+                        mag,
+                        SystemClock.elapsedRealtimeNanos(),
+                    )
+                }
+            }
         }
     }
 
@@ -272,6 +332,94 @@ class VehicleTelemetryStreamer(
         _snapshot.update {
             it.copy(gForce = mag / STANDARD_GRAVITY, longitudinalG = lonG, lateralG = latG)
         }
+    }
+
+    /**
+     * Project device-frame linear acceleration onto the vehicle's forward axis (m/s²).
+     * Returns null when heading is not yet known.
+     */
+    private fun projectForwardAccel(linear: FloatArray): Float? {
+        if (!hasRotation) return null
+        val r = rotationMatrix
+        val east = r[0] * linear[0] + r[1] * linear[1] + r[2] * linear[2]
+        val north = r[3] * linear[0] + r[4] * linear[1] + r[5] * linear[2]
+        val snap = _snapshot.value
+        val moving = (lastGpsSpeedMps ?: 0f) >= MIN_SPEED_FOR_COURSE_MPS && snap.bearingDeg != null
+        val headingDeg = if (moving) snap.bearingDeg else snap.yawDeg
+        if (headingDeg == null) return null
+        val h = Math.toRadians(headingDeg.toDouble())
+        val fwdE = sin(h).toFloat()
+        val fwdN = cos(h).toFloat()
+        return east * fwdE + north * fwdN
+    }
+
+    /** Hard-reanchor the fused speed on a fresh GPS speed sample. */
+    private fun reanchorFromGps(gpsSpeed: Float, elapsedNs: Long) {
+        lastGpsSpeedMps = gpsSpeed
+        lastGpsSpeedElapsedNs = elapsedNs
+        val stationary = gpsSpeed < STATIONARY_GPS_MPS &&
+            abs(lastForwardAccelMps2) < ACCEL_DEADBAND_MPS2 &&
+            lastLinearMagMps2 < STATIONARY_LINEAR_MAG_MPS2
+        fusedSpeedMps = if (stationary) 0f else gpsSpeed.coerceAtLeast(0f)
+        lastSpeedPublishNs = elapsedNs
+    }
+
+    /**
+     * Integrate longitudinal acceleration between GPS ticks so instantaneous speed
+     * stays responsive at IMU rate, then publish `speedMps` at ~20 Hz for the UI.
+     * No value is published until a real GPS speed has arrived and `hasFix` is true.
+     */
+    private fun integrateForwardSpeed(aForward: Float?, linearMag: Float, nowNs: Long) {
+        if (aForward != null) lastForwardAccelMps2 = aForward
+        lastLinearMagMps2 = linearMag
+
+        val gpsSpeed = lastGpsSpeedMps
+        if (!_snapshot.value.hasFix || gpsSpeed == null) {
+            lastFusionImuNs = nowNs
+            return
+        }
+
+        val dt = if (lastFusionImuNs != 0L) (nowNs - lastFusionImuNs) / 1_000_000_000f else 0f
+        lastFusionImuNs = nowNs
+
+        val stationary = gpsSpeed < STATIONARY_GPS_MPS &&
+            abs(lastForwardAccelMps2) < ACCEL_DEADBAND_MPS2 &&
+            linearMag < STATIONARY_LINEAR_MAG_MPS2
+        if (stationary) {
+            fusedSpeedMps = 0f
+            publishFusedSpeed(nowNs, force = true)
+            return
+        }
+
+        if (dt > 0f && dt <= 0.25f) {
+            var a = lastForwardAccelMps2
+            if (abs(a) < ACCEL_DEADBAND_MPS2) a = 0f
+            var fused = ((fusedSpeedMps ?: gpsSpeed) + dt * a).coerceAtLeast(0f)
+            val ageS = if (lastGpsSpeedElapsedNs != 0L) {
+                (nowNs - lastGpsSpeedElapsedNs) / 1_000_000_000f
+            } else {
+                0f
+            }
+            if (ageS > GPS_STALE_S) {
+                val decay = exp(-(dt / FUSION_DECAY_TAU_S).toDouble()).toFloat()
+                fused = gpsSpeed + (fused - gpsSpeed) * decay
+                val lo = (gpsSpeed - FUSION_MAX_DRIFT_MPS).coerceAtLeast(0f)
+                val hi = gpsSpeed + FUSION_MAX_DRIFT_MPS
+                fused = fused.coerceIn(lo, hi)
+            }
+            fusedSpeedMps = fused
+        }
+        publishFusedSpeed(nowNs, force = false)
+    }
+
+    private fun publishFusedSpeed(nowNs: Long, force: Boolean) {
+        if (lastGpsSpeedMps == null || !_snapshot.value.hasFix) return
+        if (!force && lastSpeedPublishNs != 0L && nowNs - lastSpeedPublishNs < SPEED_PUBLISH_INTERVAL_NS) {
+            return
+        }
+        lastSpeedPublishNs = nowNs
+        val speed = fusedSpeedMps
+        _snapshot.update { it.copy(speedMps = speed) }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -349,11 +497,19 @@ class VehicleTelemetryStreamer(
     companion object {
         const val VEHICLE_UDP_PORT = 9201
         private const val SEND_PERIOD_MS = 100L // 10 Hz
-        private const val GPS_INTERVAL_MS = 100L
+        private const val GPS_MIN_TIME_MS = 100L
+        private const val GPS_MIN_DISTANCE_M = 0f
         private const val NETWORK_INTERVAL_MS = 1_000L
         private const val GPS_PREFERENCE_WINDOW_NS = 5_000_000_000L
         private const val GRAVITY_ALPHA = 0.8f
         private const val STANDARD_GRAVITY = 9.80665f
         private const val MIN_SPEED_FOR_COURSE_MPS = 2.0f
+        private const val ACCEL_DEADBAND_MPS2 = 0.15f
+        private const val STATIONARY_GPS_MPS = 0.4f
+        private const val STATIONARY_LINEAR_MAG_MPS2 = 0.40f
+        private const val GPS_STALE_S = 1.5f
+        private const val FUSION_DECAY_TAU_S = 0.45f
+        private const val FUSION_MAX_DRIFT_MPS = 4f
+        private const val SPEED_PUBLISH_INTERVAL_NS = 50_000_000L // 20 Hz UI updates
     }
 }

@@ -152,6 +152,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         }
         item { TelemetryCard(streaming, starlink, vehicle) }
         item { RadarCard(starlink, starlinkLive) }
+        item { SpeedometerCard(vehicle) }
         item { VehicleCard(streaming, vehicle) }
         item {
             AiRoutingCard(
@@ -447,6 +448,19 @@ private fun RadarCard(s: StarlinkSnapshot, live: Boolean) {
             "Radar fills from the dish's real wedge_fraction_obstructed once /dev/starlink is live."
         }
         Text(caption, color = HudColors.TextMuted, fontSize = 12.sp)
+    }
+}
+
+// ---------------------------------------------------------------- speedometer
+
+@Composable
+private fun SpeedometerCard(v: VehicleSnapshot) {
+    HudCard(title = "Vehicle Speedometer") {
+        CamrySpeedometer(
+            speedMps = v.speedMps,
+            bearingDeg = v.bearingDeg,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
     }
 }
 
