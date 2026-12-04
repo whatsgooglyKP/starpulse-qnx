@@ -226,7 +226,7 @@ cat /dev/starlink
 
 Flags: `--host <ip>` (default `127.0.0.1`), `--port <port>` (default `9200`), `--interval-ms <ms>` (default `500`, range 50–3600000), `--once` (no mount, no root needed).
 
-On a live Mini you should see a real `DishGetStatusResponse` decoded as JSON: `state`, `device_id`, `hardware_version`, `software_version`, `uptime_s`, `pop_ping_latency_ms`, `pop_ping_drop_rate`, downlink/uplink throughput, boresight, SNR flags, `obstruction{...}`, `outage{...}`, `gps{...}`, `alerts[]`, plus `poll_latency_us` measured on QNX. This project's Mini identified as `mini1_panda_prod2` on firmware `2026.11.12.mr91205` (later also `2026.11.22.cr91938.1`). Current firmware often nests obstruction/GPS and **omits** the legacy 12-wedge arrays (`wedge_fraction_obstructed` / `wedge_abs_fraction_obstructed`, proto fields 2 and 3, now `reserved`). When the dish does not send them, we omit them — we never fill twelve zeros to make a radar look busy.
+On a live Mini you should see a real `DishGetStatusResponse` decoded as JSON: `state`, `device_id`, `hardware_version`, `software_version`, `uptime_s`, `pop_ping_latency_ms`, `pop_ping_drop_rate`, downlink/uplink throughput, boresight, SNR flags, `obstruction{...}`, `outage{...}`, `gps{...}`, `alerts[]`, plus `poll_latency_us` measured on QNX. This project's Mini identified as `mini1_panda_prod2` on firmware `2026.11.12.mr91205` (later also `2026.11.22.cr91938.1`). Current firmware often nests obstruction/GPS and **omits** the legacy 12-wedge arrays (`wedge_fraction_obstructed` / `wedge_abs_fraction_obstructed`, proto fields 2 and 3, now `reserved`). When the dish does not send them, we omit them — we never fill twelve zeros. The Pixel app no longer draws a 12-wedge radar; it shows live `fraction_obstructed` in telemetry and a drive-incident / outage-area log instead.
 
 ---
 
@@ -375,7 +375,7 @@ On first launch:
 
 1. Tap **Start Live Streaming** and allow **Precise** location.
 2. Set **QNX bridge host IP** to the laptop's Wi-Fi IPv4 (`ipconfig`), then **Save**.
-3. The Camry-style monochrome 0–140 MPH speedometer is driven by real GPS + IMU fusion; it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives. The live route trail and Hybrid Outage Engine (Gemini Nano on-device in a dead zone, cloud only when online) use the same real frames. Incidents are appended to `filesDir/starpulse_incidents.jsonl`.
+3. The Camry-style monochrome 0–140 MPH speedometer is driven by real GPS + IMU fusion; it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives. The live route trail, incident / outage-area log, and Hybrid Outage Engine (Gemini Nano on-device in a dead zone, cloud only when online) use the same real frames. Incidents are appended to `filesDir/starpulse_incidents.jsonl`. After a drive, **Generate Black Box Report** writes a PDF and JSON to `Downloads/StarPulse` from QNX `/capture` / `/events` when reachable, otherwise from the phone session, labeled by source.
 
 ### What a real road test looks like
 
@@ -415,7 +415,7 @@ Toolchain, again: `q++ -Vgcc_ntox86_64 -std=gnu++17 -D_QNX_SOURCE`. See the [`Ma
 A plain `ssh root@192.168.56.101` failed to agree on a cipher/MAC. The flags that work, and that `make deploy` already passes, are `-c aes128-ctr -o MACs=hmac-sha2-256`. We first tried `-m hmac-sha2-256`; Windows `scp` rejects `-m`, which is why the `Makefile` uses `-o MACs=...` (`SSH_OPTS`). Keep those flags on the reverse tunnel too.
 
 **2. Starlink Mini firmware `2026.11.12.mr91205` / `2026.11.22.cr91938.1` — nested JSON and a missing 12-wedge array.**
-Live `DishGetStatusResponse` on current Mini firmware nests `obstruction` and `gps`, and treats the old 12-element `wedge_fraction_obstructed` / `wedge_abs_fraction_obstructed` fields as reserved. If you assume a flat document or always-present wedges, the Pixel radar will sit on "dish has not reported wedge data yet" and a naive parser will miss `currently_obstructed`. `starlink_rm` skips unknown protobuf fields, omits wedges when the dish doesn't send them, and `outage_monitor`'s `GET /starlink` copies the nested obstruction/GPS fields to the top level for the app. Do not invent twelve zeros.
+Live `DishGetStatusResponse` on current Mini firmware nests `obstruction` and `gps`, and treats the old 12-element `wedge_fraction_obstructed` / `wedge_abs_fraction_obstructed` fields as reserved. If you assume a flat document or always-present wedges, a naive parser will miss nested `currently_obstructed` and may invent an empty 12-wedge map. `starlink_rm` skips unknown protobuf fields, omits wedges when the dish doesn't send them, and `outage_monitor`'s `GET /starlink` copies the nested obstruction/GPS fields to the top level for the app. Do not invent twelve zeros.
 
 **3. Windows Firewall swallowing UDP `:9201`.**
 `vehicle_rm` will sit in `awaiting_pixel_telemetry` forever, and `laptop_relay.py` will show `udp rx=0`, if the inbound UDP 9201 (or TCP 9202) rule isn't present. Add the two `netsh advfirewall` rules in Step 5 from an **Administrator** prompt, then confirm the Pixel host IP is the laptop's *Wi-Fi* IPv4, not `192.168.56.101` (the phone cannot reach the host-only adapter).

@@ -1,20 +1,37 @@
 package com.starpulse.qnx
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.starpulse.qnx.ai.HybridOutageEngine
 import com.starpulse.qnx.data.SettingsStore
 import com.starpulse.qnx.data.StarPulseSettings
 import com.starpulse.qnx.network.QnxStarlinkClient
+import com.starpulse.qnx.report.BlackBoxReportBuilder
+import com.starpulse.qnx.report.BlackBoxReportStore
+import com.starpulse.qnx.report.QnxCaptureClient
+import com.starpulse.qnx.report.RemoteCapture
+import com.starpulse.qnx.report.SessionRecorder
 import com.starpulse.qnx.route.RoutePoint
 import com.starpulse.qnx.route.RouteTrail
 import com.starpulse.qnx.sensors.VehicleTelemetryStreamer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+sealed class ReportUiState {
+    data object Idle : ReportUiState()
+    data object Generating : ReportUiState()
+    data class Saved(val pdfName: String, val jsonName: String, val pdfUri: Uri) : ReportUiState()
+    data class Failed(val message: String) : ReportUiState()
+}
 
 /** Wires the real-hardware streamers, the QNX poller and the hybrid AI engine together. */
 class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
@@ -30,6 +47,7 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         vehicle = vehicleStreamer.snapshot,
         cloudApiKey = { settingsStore.settings.value.cloudApiKey },
     )
+    val sessionRecorder = SessionRecorder()
 
     private val _streaming = MutableStateFlow(false)
     val streaming: StateFlow<Boolean> = _streaming.asStateFlow()
@@ -37,6 +55,11 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
     private val _route = MutableStateFlow(RouteTrail())
     /** Live GPS breadcrumb trail: real Pixel 10 fixes only, deduped to >= 2 m steps. */
     val route: StateFlow<RouteTrail> = _route.asStateFlow()
+
+    private val _reportState = MutableStateFlow<ReportUiState>(ReportUiState.Idle)
+    val reportState: StateFlow<ReportUiState> = _reportState.asStateFlow()
+
+    private var recordJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -72,11 +95,18 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         starlinkClient.start(host)
         engine.watch(starlinkClient.snapshot)
         _streaming.value = true
+        recordJob?.cancel()
+        recordJob = viewModelScope.launch {
+            combine(starlinkClient.snapshot, vehicleStreamer.snapshot) { sl, v -> sl to v }
+                .collect { (sl, v) -> sessionRecorder.record(sl, v) }
+        }
     }
 
     fun stopStreaming() {
         if (!_streaming.value) return
-        // Stop the engine first so "stream stopped" is never logged as a Starlink outage.
+        // Stop recording and the engine first so "stream stopped" is never logged as a Starlink outage.
+        recordJob?.cancel()
+        recordJob = null
         engine.stopWatching()
         starlinkClient.stop()
         vehicleStreamer.stop()
@@ -93,6 +123,47 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
             starlinkClient.updateHost(host)
         }
     }
+
+    fun generateBlackBoxReport() {
+        if (_reportState.value is ReportUiState.Generating) return
+        val app = getApplication<Application>()
+        val host = hostOrNull()
+        val samples = sessionRecorder.snapshot()
+        val trail = _route.value
+        val incidents = engine.incidents.value
+        if (!BlackBoxReportBuilder.hasReportableData(
+                phoneSamples = samples,
+                trail = trail,
+                phoneIncidents = incidents,
+            )
+        ) {
+            _reportState.value = ReportUiState.Failed("Start a drive to generate a report")
+            return
+        }
+        _reportState.value = ReportUiState.Generating
+        viewModelScope.launch {
+            try {
+                val remote = withContext(Dispatchers.IO) {
+                    if (host != null) QnxCaptureClient.fetch(host) else RemoteCapture()
+                }
+                val report = withContext(Dispatchers.Default) {
+                    BlackBoxReportBuilder.build(
+                        generatedAtMs = System.currentTimeMillis(),
+                        remote = remote,
+                        phoneSamples = samples,
+                        trail = trail,
+                        phoneIncidents = incidents,
+                    )
+                }
+                val saved = withContext(Dispatchers.IO) { BlackBoxReportStore.save(app, report) }
+                _reportState.value = ReportUiState.Saved(saved.pdfDisplayName, saved.jsonDisplayName, saved.pdfUri)
+            } catch (t: Throwable) {
+                _reportState.value = ReportUiState.Failed(t.message ?: t.javaClass.simpleName)
+            }
+        }
+    }
+
+    fun shareReport(uri: Uri) = BlackBoxReportStore.shareIntent(uri)
 
     override fun onCleared() {
         stopStreaming()

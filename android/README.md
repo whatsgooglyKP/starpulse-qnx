@@ -3,9 +3,10 @@
 Kotlin + Jetpack Compose dashboard for the StarPulse QNX outage and road-event black box. It runs on a **Google Pixel 10** (Android 15/16).
 
 * Reads the phone's **GPS and IMU hardware** and streams compact JSON frames at **10 Hz over UDP** to QNX `vehicle_rm` (`/dev/vehicle`) on port **9201**.
-* Polls QNX **`/dev/starlink`** over HTTP at **2 Hz** (`http://<host>:9202/starlink`) and shows ping, drop, DL/UL, obstruction, QNX poll µs, and a **12-wedge sky-obstruction radar**.
-* Draws a monochrome **2005 Toyota Camry-style 0–140 MPH speedometer** under the radar. The needle is driven by a real **GPS + IMU speed fusion** (no mock numbers); it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives.
+* Polls QNX **`/dev/starlink`** over HTTP at **2 Hz** (`http://<host>:9202/starlink`) and shows ping, drop, DL/UL, obstruction %, and QNX poll µs. A **Drive incidents & outage areas** card near the top lists real black-box events (time, type, duration when known, mph, location).
+* Draws a monochrome **2005 Toyota Camry-style 0–140 MPH speedometer** under the live telemetry. The needle is driven by a real **GPS + IMU speed fusion** (no mock numbers); it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives.
 * Runs the **Hybrid Outage Engine**. It fires on real outage or degradation and calls three structured tools: `log_outage_incident`, `classify_obstruction_wedge`, and `generate_driver_brief`. The brief is routed either to **Gemini Nano on the device** (offline, $0.00) or to a **cloud API** (online, with a key). Every routing decision is counted, and each incident is appended to `filesDir/starpulse_incidents.jsonl`.
+* Can **Generate a Black Box Report** (PDF + JSON in `Downloads/StarPulse`, with a share sheet) after a drive has real session data. The report prefers QNX `outage_monitor` `/capture`, `/events` and `/metrics` when the bridge is reachable, and falls back to the phone's session, route trail and incident log, labeling the source of each section. It opens with last known position, last good link, and where the connection dropped and returned. Footer: `Informational drive record — not an emergency or rescue service.` Current Mini firmware often omits the legacy 12-wedge arrays, so the app no longer draws a wedge radar; obstruction % still comes from `fraction_obstructed`.
 
 **All data comes from real hardware. The app contains no synthetic, mock, or seed telemetry.** When `/dev/starlink` isn't live, the UI shows `Awaiting live QNX / Starlink stream` with dashes (`—`). Before the GPS locks, it shows `Acquiring GPS fix…`.
 
@@ -45,7 +46,8 @@ android/
             ├── ai/GeminiNanoClient.kt                ML Kit GenAI Prompt API (AICore / Gemini Nano)
             ├── ai/CloudApiClient.kt                  OpenAI (sk-...) or Gemini API over HttpURLConnection
             ├── ai/OutageModels.kt                    OutageIncident, ToolCallRecord, UsageMetrics
-            └── ui/{StarPulseScreen.kt, SkyObstructionRadar.kt, CamrySpeedometer.kt, theme/Theme.kt}
+            ├── report/{BlackBoxReport.kt, BlackBoxReportBuilder.kt, BlackBoxReportRenderer.kt, …}
+            └── ui/{StarPulseScreen.kt, CamrySpeedometer.kt, RouteTrailMap.kt, theme/Theme.kt}
 ```
 
 ## Build and install on the Pixel 10 (Windows)
@@ -113,7 +115,7 @@ Any value the hardware hasn't produced yet is JSON `null`.
 `connected`, `status`, `timestamp_ns`, `poll_latency_us`, `device_id`, `software_version`, `uptime_s`, `pop_ping_latency_ms`, `pop_ping_drop_rate` (0–1), `downlink_mbps`, `uplink_mbps`, `currently_obstructed`, `fraction_obstructed` (0–1), `valid_s`, `boresight_azimuth_deg`, `boresight_elevation_deg`, `wedge_fraction_obstructed` (12 floats, 0–1), `is_snr_above_noise_floor`.
 Today's Day-1 reply, `{"connected":false,"status":"awaiting_live_dish"}`, is handled and renders the awaiting state.
 
-Assumption: wedge `i` covers `[i·30°, i·30°+30°)` clockwise from north. This is what the radar draws and what `classify_obstruction_wedge` uses for labels (for example, wedge 1 is `NE (30°-60°)`). If the dish's convention turns out to be offset, change `HybridOutageEngine.wedgeLabel` and the radar's start angle.
+Assumption: when the dish does send `wedge_fraction_obstructed`, wedge `i` covers `[i·30°, i·30°+30°)` clockwise from north. That is what `classify_obstruction_wedge` uses for labels (for example, wedge 1 is `NE (30°-60°)`). Current Mini firmware often omits those arrays; the app does not invent twelve zeros or draw a wedge radar. If the dish's convention turns out to be offset, change `HybridOutageEngine.wedgeLabel`.
 
 ## Outage trigger and hybrid routing
 * **Trigger** (edge-detected, re-arms after 3 s healthy, 5 s cooldown): any of `connected` going true→false; `currently_obstructed == true`; `pop_ping_drop_rate >= 0.25`; `pop_ping_latency_ms >= 150`.

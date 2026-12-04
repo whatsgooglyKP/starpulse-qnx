@@ -16,12 +16,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,20 +46,28 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.content.ActivityNotFoundException
+import com.starpulse.qnx.ReportUiState
 import com.starpulse.qnx.StarPulseViewModel
+import com.starpulse.qnx.report.BlackBoxParsers
+import kotlinx.coroutines.delay
 import com.starpulse.qnx.ai.GeminiNanoClient
 import com.starpulse.qnx.ai.HybridOutageEngine
-import com.starpulse.qnx.ai.InferenceRoute
 import com.starpulse.qnx.ai.OutageIncident
 import com.starpulse.qnx.ai.UsageMetrics
 import com.starpulse.qnx.data.SettingsStore
@@ -86,6 +97,10 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
     val nanoAvailability by vm.engine.nano.availability.collectAsStateWithLifecycle()
     val nanoDetail by vm.engine.nano.detail.collectAsStateWithLifecycle()
     val routeLog by vm.engine.lastRouteLog.collectAsStateWithLifecycle()
+    val sessionHasData by vm.sessionRecorder.hasData.collectAsStateWithLifecycle()
+    val reportState by vm.reportState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val hasReportData = sessionHasData || route.points.isNotEmpty() || incidents.isNotEmpty()
 
     var permissionMessage by remember { mutableStateOf<String?>(null) }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -151,8 +166,8 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 onToggle = onToggle,
             )
         }
+        item { DriveLogCard(incidents) }
         item { TelemetryCard(streaming, starlink, vehicle) }
-        item { RadarCard(starlink, starlinkLive) }
         item { SpeedometerCard(vehicle) }
         item { RouteTrailCard(trail = route, vehicle = vehicle, incidents = incidents, onClear = vm::clearRoute) }
         item { VehicleCard(streaming, vehicle) }
@@ -168,18 +183,19 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 incidentsPath = vm.engine.incidentsFilePath(),
             )
         }
-        if (incidents.isEmpty()) {
-            item {
-                Text(
-                    "No outages logged yet. The black box fires automatically on a real Starlink " +
-                        "link loss, obstruction, ≥25% ping drop or ≥150 ms latency.",
-                    color = HudColors.TextMuted,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                )
-            }
-        } else {
-            items(incidents, key = { it.id + it.timestampUtcMs }) { IncidentRow(it) }
+        item {
+            BlackBoxReportCard(
+                hasData = hasReportData,
+                streaming = streaming,
+                state = reportState,
+                onGenerate = vm::generateBlackBoxReport,
+                onShare = { uri ->
+                    try {
+                        context.startActivity(vm.shareReport(uri))
+                    } catch (_: ActivityNotFoundException) {
+                    }
+                },
+            )
         }
         item { Spacer(Modifier.height(24.dp)) }
     }
@@ -278,6 +294,20 @@ private fun SettingsBar(
         if (key.isEmpty()) key = settings.cloudApiKey
     }
     val dirty = host.trim() != settings.qnxHost || key.trim() != settings.cloudApiKey
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    var hostFocused by remember { mutableStateOf(false) }
+    var keyFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(hostFocused, keyFocused) {
+        if (!hostFocused && !keyFocused) {
+            delay(80)
+            if (!hostFocused && !keyFocused) keyboard?.hide()
+        }
+    }
+    fun dismissKeyboard() {
+        keyboard?.hide()
+        focusManager.clearFocus()
+    }
 
     HudCard(title = "Target & Settings") {
         OutlinedTextField(
@@ -286,8 +316,10 @@ private fun SettingsBar(
             label = { Text("QNX bridge host IP") },
             placeholder = { Text(SettingsStore.DEFAULT_HOST_HINT) },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { hostFocused = it.isFocused },
         )
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
@@ -296,8 +328,11 @@ private fun SettingsBar(
             label = { Text("Cloud API key (optional: OpenAI sk-… or Gemini)") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { dismissKeyboard() }),
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { keyFocused = it.isFocused },
         )
         Text(
             "UDP → :${VehicleTelemetryStreamer.VEHICLE_UDP_PORT} (/dev/vehicle) · " +
@@ -321,7 +356,7 @@ private fun SettingsBar(
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(
-                onClick = { onSave(host, key) },
+                onClick = { dismissKeyboard(); onSave(host, key) },
                 enabled = dirty,
                 border = BorderStroke(1.dp, if (dirty) HudColors.Cyan else HudColors.PanelBorder),
                 colors = ButtonDefaults.outlinedButtonColors(
@@ -331,7 +366,7 @@ private fun SettingsBar(
                 modifier = Modifier.weight(1f),
             ) { Text("Save", fontWeight = FontWeight.Bold) }
             Button(
-                onClick = onToggle,
+                onClick = { dismissKeyboard(); onToggle() },
                 border = if (streaming) BorderStroke(1.5.dp, Color.White) else null,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (streaming) Color.Black else HudColors.Cyan,
@@ -431,28 +466,6 @@ private fun MetricTile(label: String, value: String, unit: String, modifier: Mod
     }
 }
 
-// ---------------------------------------------------------------- radar
-
-@Composable
-private fun RadarCard(s: StarlinkSnapshot, live: Boolean) {
-    HudCard(title = "12-Wedge Sky Obstruction Radar") {
-        SkyObstructionRadar(
-            wedges = s.wedgeFractionObstructed,
-            live = live,
-            boresightAzimuthDeg = s.boresightAzimuthDeg,
-            modifier = Modifier.padding(horizontal = 24.dp),
-        )
-        val caption = if (live) {
-            "Boresight az ${fmt(s.boresightAzimuthDeg, "%.1f")}° · el ${fmt(s.boresightElevationDeg, "%.1f")}° · " +
-                "obstruction window ${fmt(s.validS, "%.0f")} s" +
-                if (s.wedgeFractionObstructed == null) " · dish has not reported wedge data yet" else ""
-        } else {
-            "Radar fills from the dish's real wedge_fraction_obstructed once /dev/starlink is live."
-        }
-        Text(caption, color = HudColors.TextMuted, fontSize = 12.sp)
-    }
-}
-
 // ---------------------------------------------------------------- speedometer
 
 @Composable
@@ -547,75 +560,145 @@ private fun AiRoutingCard(
 }
 
 @Composable
-private fun IncidentRow(inc: OutageIncident) {
-    val cloud = inc.route == InferenceRoute.CLOUD_API
-    val badgeColor = if (cloud) HudColors.Violet else HudColors.Cyan
-    val badge = when {
-        cloud -> "Cloud API · ${inc.engine.substringAfter(':')} · " +
-            String.format(Locale.US, "%.5f USD est.", inc.estimatedCostUsd)
-        inc.engine == HybridOutageEngine.ENGINE_NANO ->
-            "Gemini Nano · ${if (inc.deadZone) "Offline" else "On-device"} · 0.00 USD"
-        else -> "On-device template (Nano not ready) · 0.00 USD"
-    }
-    Card(
-        colors = CardDefaults.cardColors(containerColor = HudColors.Panel),
-        border = BorderStroke(1.dp, if (inc.deadZone) HudColors.Amber.copy(alpha = 0.5f) else HudColors.PanelBorder),
-        shape = RoundedCornerShape(12.dp),
-    ) {
-        Column(Modifier.padding(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    localTime(inc.timestampUtcMs),
-                    color = HudColors.TextPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (inc.deadZone) "DEAD ZONE" else "ONLINE",
-                    color = if (inc.deadZone) HudColors.Amber else HudColors.Green,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Spacer(Modifier.weight(1f))
-                Text("${inc.inferenceLatencyMs} ms", color = HudColors.TextMuted, fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace)
+private fun DriveLogCard(incidents: List<OutageIncident>) {
+    val rows = remember(incidents) { BlackBoxParsers.incidentsFromPhone(incidents) }
+    val areaCount = rows.count { BlackBoxParsers.isLinkLost(it.type) }
+    HudCard(title = "Drive incidents & outage areas") {
+        Text(
+            "Drive incidents: ${incidents.size}  ·  Outage areas: $areaCount",
+            color = Color.White,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            "Outage areas are stretches where the Starlink link was lost. Times, speeds and coordinates come from the live incident log.",
+            color = HudColors.TextMuted,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
+        )
+        if (incidents.isEmpty()) {
+            Text(
+                "No outages logged yet. The black box fires automatically on a real Starlink " +
+                    "link loss, obstruction, ≥25% ping drop or ≥150 ms latency.",
+                color = HudColors.TextMuted,
+                fontSize = 13.sp,
+            )
+        } else {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .border(1.dp, HudColors.PanelBorder, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    rows.forEachIndexed { index, inc ->
+                        if (index > 0) {
+                            HorizontalDivider(color = HudColors.PanelBorder, modifier = Modifier.padding(vertical = 6.dp))
+                        }
+                        DriveLogRow(inc)
+                    }
+                }
             }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                badge,
-                color = badgeColor,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .background(badgeColor.copy(alpha = 0.10f), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(inc.driverBrief, color = HudColors.TextPrimary, fontSize = 14.sp)
-            Spacer(Modifier.height(6.dp))
-            Text(
-                listOfNotNull(
-                    inc.dominantWedgeLabel?.let { "wedge $it" },
-                    inc.dropPercent?.let { String.format(Locale.US, "drop %.0f%%", it) },
-                    inc.latencyMs?.let { String.format(Locale.US, "%.0f ms", it) },
-                    inc.speedMph?.let { String.format(Locale.US, "%.0f mph", it) },
-                    if (inc.latitude != null && inc.longitude != null)
-                        String.format(Locale.US, "%.5f, %.5f", inc.latitude, inc.longitude) else "no GPS fix",
-                ).joinToString(" · "),
-                color = HudColors.TextMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-            Text(
-                "tools: " + inc.toolCalls.joinToString(" → ") { "${it.name} (${it.durationMs} ms)" },
-                color = HudColors.TextMuted,
-                fontSize = 10.sp,
-            )
-            Text("route: ${inc.routeReason}", color = HudColors.TextMuted, fontSize = 10.sp,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
+    }
+}
+
+@Composable
+private fun DriveLogRow(inc: com.starpulse.qnx.report.IncidentLine) {
+    val loc = if (inc.latitude != null && inc.longitude != null)
+        BlackBoxParsers.formatCoord(inc.latitude, inc.longitude) else "no GPS fix"
+    val mph = inc.speedMph?.let { String.format(Locale.US, "%.0f mph", it) } ?: DASH
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                localTime(inc.timeMs),
+                color = Color.White,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                inc.type,
+                color = HudColors.Cyan,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Text(
+            "Duration " + BlackBoxParsers.formatDuration(inc.durationMs) + "  ·  " + mph + "  ·  " + loc,
+            color = HudColors.TextMuted,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}
+
+@Composable
+private fun BlackBoxReportCard(
+    hasData: Boolean,
+    streaming: Boolean,
+    state: ReportUiState,
+    onGenerate: () -> Unit,
+    onShare: (android.net.Uri) -> Unit,
+) {
+    val enabled = hasData && state !is ReportUiState.Generating
+    HudCard(title = "Black Box Report") {
+        Text(
+            "Builds an informational drive record from the QNX outage_monitor capture when it is reachable, " +
+                "otherwise from this phone's session. It can help review where a link dropped; it is not an emergency or rescue service.",
+            color = HudColors.TextMuted,
+            fontSize = 12.sp,
+        )
+        Spacer(Modifier.height(10.dp))
+        Button(
+            onClick = onGenerate,
+            enabled = enabled,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = HudColors.Cyan,
+                contentColor = Color.White,
+                disabledContainerColor = Color(0xFF1A1A1A),
+                disabledContentColor = Color(0xFF8A94A6),
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                when (state) {
+                    is ReportUiState.Generating -> "Generating report…"
+                    else -> "Generate Black Box Report"
+                },
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        val status = when {
+            !hasData -> "Start a drive to generate a report"
+            state is ReportUiState.Generating -> "Assembling real QNX and Pixel session data…"
+            state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}"
+            state is ReportUiState.Failed -> state.message
+            streaming && hasData -> "Session data is on the phone. You can generate now, or stop streaming first."
+            else -> "Ready to generate a report from the current session."
+        }
+        Text(status, color = HudColors.TextMuted, fontSize = 12.sp)
+        if (state is ReportUiState.Saved) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { onShare(state.pdfUri) },
+                border = BorderStroke(1.dp, HudColors.Cyan),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Share report", fontWeight = FontWeight.Bold, color = Color.White)
+            }
+        }
+        Text(
+            "Informational drive record — not an emergency or rescue service.",
+            color = HudColors.TextMuted,
+            fontSize = 10.sp,
+            modifier = Modifier.padding(top = 8.dp),
+        )
     }
 }
 
