@@ -15,3 +15,13 @@ captures/*.bin
 # Local drive captures written by scripts/laptop_relay.py (real frames; can be large)
 captures/
 __pycache__/
+
+# Android local SDK path (machine-specific; never commit)
+local.properties
+
+# Android / Gradle extras (android/.gitignore also covers these)
+.gradle/
+*.apk
+*.aab
+*.jks
+*.keystore
