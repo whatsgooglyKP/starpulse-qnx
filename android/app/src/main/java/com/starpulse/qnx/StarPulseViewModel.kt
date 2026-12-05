@@ -15,6 +15,7 @@ import com.starpulse.qnx.network.QnxStarlinkClient
 import com.starpulse.qnx.report.BlackBoxParsers
 import com.starpulse.qnx.report.BlackBoxReportBuilder
 import com.starpulse.qnx.report.DriveAnalysis
+import com.starpulse.qnx.report.DriveIncidents
 import com.starpulse.qnx.report.DriveReportBuilder
 import com.starpulse.qnx.report.DriveReportStore
 import com.starpulse.qnx.report.NominatimRoadNamer
@@ -467,6 +468,9 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
                         trail = data.trail,
                         phoneIncidents = data.incidents,
                         roadNamer = namer,
+                        pastDrives = loadPastDrives(session.id),
+                        countyOf = { lat, lon -> roadNamer.cachedCounty(lat, lon) },
+                        driveId = session.id,
                     )
                 }
                 val saved = withContext(Dispatchers.IO) { DriveReportStore.save(app, report, tiles) }
@@ -493,6 +497,19 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /**
+     * Every other saved, finished session on this phone (the last [SessionLog.KEEP_SESSIONS]),
+     * run through the same incident pipeline, so the report clusters incidents across drives.
+     */
+    private fun loadPastDrives(excludeId: String?): List<DriveIncidents> =
+        runCatching { sessionLog.list() }.getOrDefault(emptyList())
+            .filter { it.id != excludeId && it.stopMs != null }
+            .mapNotNull { info ->
+                runCatching {
+                    sessionLog.load(info.id)?.let { p -> DriveReportBuilder.pastDrive(info.id, info.startMs, p.samples, p.points) }
+                }.getOrNull()
+            }
 
     /** Road name for a drop pin in the live list (cached; null until looked up or offline). */
     suspend fun roadNameFor(lat: Double, lon: Double): String? =

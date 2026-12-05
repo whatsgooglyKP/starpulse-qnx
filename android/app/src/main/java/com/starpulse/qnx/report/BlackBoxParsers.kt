@@ -26,6 +26,12 @@ data class ReportTick(
     val latitude: Double?,
     val longitude: Double?,
     val source: String,
+    /**
+     * The dish's own outage cause or state on this tick (e.g. OBSTRUCTED, NO_SCHEDULE, SEARCHING),
+     * read from the /dev/starlink JSON in the QNX capture. Null when the feed did not carry one
+     * (the phone session log never does) or the dish reported CONNECTED.
+     */
+    val dishState: String? = null,
 )
 
 data class RawQnxEvent(
@@ -80,7 +86,18 @@ object BlackBoxParsers {
             latitude = veh?.let { vehicleCoord(it, "lat", "latitude") },
             longitude = veh?.let { vehicleCoord(it, "lon", "longitude") },
             source = SOURCE_QNX_CAPTURE,
+            dishState = sl?.let { dishStateOf(it) },
         )
+    }
+
+    /** starlink_rm writes `outage.cause` (enum name) and `state`; CONNECTED/live means no outage. */
+    fun dishStateOf(sl: JSONObject): String? {
+        val cause = sl.optJSONObject("outage")?.let { o ->
+            if (o.isNull("cause")) null else o.opt("cause")?.toString()
+        }?.takeIf { it.isNotBlank() && it != "null" }
+        if (cause != null) return cause
+        val st = if (sl.isNull("state")) null else sl.optString("state", "")
+        return st?.takeIf { it.isNotBlank() && it != "CONNECTED" }
     }
 
     fun parseEventsJson(body: String): List<RawQnxEvent> {

@@ -137,7 +137,7 @@ object DriveReportRenderer {
         val zone = TimeZone.getTimeZone(r.zoneId)
         val out = ArrayList<Block>()
 
-        // a. Title + session line
+        // Title + one header line, then the map with numbered pins.
         out += Block(28f, DriveReport.TITLE) { c, top ->
             c.drawText(DriveReport.TITLE, MARGIN, top + 20f, paintFor(Style.TITLE))
             r.dataLabel?.let { label ->
@@ -148,107 +148,107 @@ object DriveReportRenderer {
                 c.drawText(label, rect.left + 6f, rect.bottom - 4.5f, p)
             }
         }
-        out += textBlock(sessionLine(r, zone), Style.SUB, gapAfter = 6f)
-
-        // b. Map figure
+        out += textBlock(ReportSections.headerLine(r), Style.SUB, gapAfter = 6f)
         out += Block(MAP_HEIGHT + 8f, "[map]") { c, top -> drawMap(c, MARGIN, top, CONTENT_W, MAP_HEIGHT, r, tiles) }
 
-        // Summary strip
-        out += Block(28f, summaryText(r)) { c, top -> drawSummary(c, top, r) }
+        val top = r.spots.take(Hotspots.TOP_N)
 
-        // c. Timeline + findings
-        out += section("Start-to-stop timeline and findings")
-        out += Block(TIMELINE_H + 4f, "[timeline]") { c, top -> drawTimeline(c, MARGIN, top, CONTENT_W, TIMELINE_H, r, zone) }
-        if (r.findings.isEmpty()) {
+        // 1. Where
+        out += section(SECTION_WHERE)
+        if (top.isEmpty()) {
             out += textBlock(
-                if (r.route.isEmpty() && r.drops.isEmpty()) "No dish or GPS samples were recorded in this session."
-                else "No signal drops were recorded between start and stop.",
-                Style.BODY, gapAfter = 6f,
+                if (r.incidents.isEmpty()) "No outages were recorded on ${ReportSections.drives(r.drivesConsidered)}."
+                else "No outage had a GPS fix, so no spot could be placed.",
+                Style.BODY, gapAfter = 4f,
             )
-        } else {
-            r.findings.forEach { f ->
-                out += textBlock(time(f.timeMs, zone, seconds = true) + "  " + f.text, Style.BODY, gapAfter = 2f,
-                    indent = 12f, bullet = "•", bulletBlue = f.flagged)
-            }
-            if (r.moreFindings > 0) {
-                out += textBlock("+ ${r.moreFindings} shorter event(s), listed in the JSON file saved with this report.",
-                    Style.MUTED, gapAfter = 4f, indent = 12f)
-            }
-            out += Block(4f) { _, _ -> }
         }
-
-        // d. Section needing the most attention
-        out += section("Section needing the most attention")
-        val w = r.worst
-        if (w == null) {
+        top.forEach { h ->
+            val whenText = h.incidents.map { it.drop.startMs }.distinctBy { it / 600_000 }.take(3)
+                .joinToString(", ") { ReportSections.localTime(it, zone, withDate = h.drivesHit > 1) }
             out += textBlock(
-                if (r.segments.isEmpty()) "No GPS-tagged dish samples, so no stretch could be scored."
-                else "Every 0.5-mile window scored 0: no disconnects, ping spikes, heavy packet loss or obstruction.",
-                Style.BODY, gapAfter = 3f,
+                "${DriveRules.at(h.place, h.center)}  ·  ${Hotspots.outageWord(h.incidents.size)}  ·  ${h.label}  ·  ${h.confidence}  ·  $whenText",
+                Style.BODY, gapAfter = 2f, indent = 14f, bullet = "${h.number}.", bulletBlue = true,
             )
-        } else {
-            val span = if (r.worstStartPlace == r.worstEndPlace) "Near ${r.worstStartPlace}"
-            else "${r.worstStartPlace} to ${r.worstEndPlace}"
-            out += textBlock(
-                "$span  ·  ${fmt(w.distanceMiles, "%.2f")} mi  ·  ${time(w.startMs, zone, zoneLabel = false)}–${time(w.endMs, zone)}  ·  score ${fmt(w.score, "%.0f")}",
-                Style.BODY_BOLD, gapAfter = 2f,
-            )
-            val parts = buildList {
-                add("${fmt(w.disconnectedSec, "%.0f")} s disconnected")
-                add("${fmt(w.pingSpikeSec, "%.0f")} s with ping ≥ 150 ms" + (w.pingMaxMs?.let { " (peak ${it.roundToInt()} ms)" } ?: ""))
-                add("${fmt(w.lossSec, "%.0f")} s with loss ≥ 25%")
-                w.obstructionAvgPct?.let { avg ->
-                    add("obstruction avg ${fmt(avg, "%.1f")}%" + (w.obstructionMaxPct?.let { m -> " (max ${fmt(m, "%.0f")}%)" } ?: ""))
-                }
-            }
-            out += textBlock(parts.joinToString("  ·  "), Style.BODY, gapAfter = 2f)
-            out += textBlock(DriveAnalysis.SCORE_SHORT + " Shown in blue on the map.", Style.MUTED, gapAfter = 5f)
-        }
-
-        // e. For your next drive
-        out += section("For your next drive")
-        r.nextDrive.forEach { out += textBlock(it, Style.BODY, gapAfter = 2f, indent = 12f, bullet = "•") }
-        out += Block(4f) { _, _ -> }
-
-        // f. Where to test next
-        out += section("Where to test next")
-        if (r.whereNext.isEmpty()) out += textBlock("Record a drive with GPS to get a suggestion.", Style.BODY)
-        r.whereNext.forEachIndexed { i, n ->
-            out += textBlock(n.text, Style.BODY, gapAfter = 2f, indent = 12f, bullet = "${i + 1}.", bulletBlue = true)
         }
         out += Block(4f) { _, _ -> }
 
-        // g. Last known position
-        out += section("Last known position")
-        val lk = r.lastKnown
-        if (lk == null) {
-            out += textBlock("No GPS fix was present in the record.", Style.BODY)
-        } else {
-            val where = (r.lastKnownPlace?.let { "$it  ·  " } ?: "") + BlackBoxParsers.formatCoord(lk.latitude, lk.longitude)
-            val whenText = lk.timestampMs?.let { "  ·  " + time(it, zone, seconds = true) } ?: ""
-            val speed = lk.speedMph?.let { String.format(Locale.US, "  ·  %.0f mph", it) } ?: ""
-            val goodLink = r.lastGoodLinkMs?.let { "  ·  last good link " + time(it, zone, seconds = true) } ?: ""
-            out += textBlock(where + whenText + speed + goodLink, Style.BODY, gapAfter = 4f)
+        // 2. Why this area
+        out += section(SECTION_WHY)
+        if (top.isEmpty()) out += textBlock("Nothing to explain yet: no spot was placed.", Style.BODY, gapAfter = 4f)
+        top.forEach { h ->
+            out += textBlock(h.why, Style.BODY, gapAfter = 1f, indent = 14f, bullet = "${h.number}.", bulletBlue = true)
+            out += textBlock(h.math, Style.MUTED, gapAfter = 3f, indent = 14f)
         }
+        out += Block(3f) { _, _ -> }
 
-        // Provenance
-        val q = r.qnx
-        val qnxBits = buildList {
-            if (q.pollIntervalSource == BlackBoxReport.SOURCE_QNX_METRICS && q.pollIntervalMs != null) add("${q.pollIntervalMs} ms tick")
-            q.schedPolicy?.let { add(it + (q.schedPriority?.let { p -> " prio $p" } ?: "")) }
-            q.tickCount?.let { add("$it ticks") }
-            if (q.gpsSkewP50Ms != null && q.gpsSkewP95Ms != null) {
-                add("GPS-to-dish gap p50 ${fmt(q.gpsSkewP50Ms, "%.0f")} ms / p95 ${fmt(q.gpsSkewP95Ms, "%.0f")} ms" +
-                    (q.gpsSkewSamples?.let { " ($it samples)" } ?: ""))
+        // 3. All incidents (whole feed; display may truncate)
+        out += section(SECTION_INCIDENTS)
+        if (r.incidents.isEmpty()) out += textBlock("No threshold crossings in the whole feed for this drive.", Style.BODY, gapAfter = 4f)
+        r.incidents.take(MAX_INCIDENT_ROWS).forEach { i ->
+            val where = i.point?.let { DriveRules.at(i.drop.place, it) } ?: "no GPS fix"
+            val dur = i.drop.durationMs?.let { DriveRules.formatSeconds(it) } ?: "—"
+            val peak = peakText(i)
+            val spot = r.spotNumberOf[i]?.let { "  ·  spot $it" } ?: ""
+            val cls = when (i.skyClass) {
+                SkyClass.OBSTRUCTION -> "  ·  likely trees/overpass"
+                SkyClass.CLEAR_SKY -> "  ·  clear sky"
+                SkyClass.UNKNOWN -> ""
             }
+            val cause = i.dishCause?.let { "  ·  dish: $it" } ?: ""
+            out += textBlock(
+                "${time(i.drop.startMs, zone, seconds = true)}  ${i.drop.metric.label}$peak, $dur  ·  $where$spot$cls$cause",
+                Style.SMALL, gapAfter = 1.2f,
+            )
         }
-        val provenance = listOfNotNull(
-            qnxBits.takeIf { it.isNotEmpty() }?.let { "QNX outage_monitor: " + it.joinToString(" · ") },
-            r.sourcesUsed.takeIf { it.isNotEmpty() }?.let { "Sources: " + it.joinToString(" · ") },
-        )
-        if (provenance.isNotEmpty()) out += textBlock(provenance.joinToString("   |   "), Style.SMALL, gapAfter = 1.5f)
-        r.notes.forEach { out += textBlock(it, Style.SMALL, gapAfter = 1.5f) }
+        if (r.incidents.size > MAX_INCIDENT_ROWS) {
+            out += textBlock("+${r.incidents.size - MAX_INCIDENT_ROWS} more in the engineer download on the dashboard.", Style.MUTED, gapAfter = 3f)
+        }
+        out += Block(4f) { _, _ -> }
+
+        // 4. Next drive recommendations
+        out += section(SECTION_NEXT)
+        if (r.whereNext.isEmpty()) out += textBlock("Record a drive with GPS to get a recommendation.", Style.BODY)
+        r.whereNext.forEachIndexed { k, n ->
+            val place = n.point?.let { p ->
+                val tag = DriveRules.at(n.name, p)
+                if (n.text.contains(BlackBoxParsers.formatCoord(p.lat, p.lon))) "" else "  ·  $tag"
+            } ?: ""
+            out += textBlock(n.text + place, Style.BODY, gapAfter = 1f, indent = 14f, bullet = "${k + 1}.", bulletBlue = true)
+            n.why?.let { out += textBlock("Why: $it", Style.MUTED, gapAfter = 3f, indent = 14f) }
+        }
+        out += Block(4f) { _, _ -> }
+
+        // 5. Candidate Wi-Fi hub sites
+        out += section(SECTION_HUBS)
+        out += textBlock(ReportSections.hubIntro(r.county), Style.BODY, gapAfter = 1f)
+        out += textBlock(ReportSections.hubStatus(r.hubs), Style.MUTED, gapAfter = 3f)
+        val hubs = r.hubs?.let { if (it.candidates.isNotEmpty()) it.candidates else it.provisional }.orEmpty()
+        hubs.forEach { z ->
+            val tag = if (z.candidate) "candidate" else "provisional"
+            out += textBlock(
+                "${DriveRules.at(z.place, z.center)}  ·  ${fmt(z.miles, "%.1f")} mi  ·  suitability ${fmt(z.score, "%.2f")} ($tag)",
+                Style.BODY_BOLD, gapAfter = 1f, indent = 14f, bullet = "H${z.number}", bulletBlue = true,
+            )
+            out += textBlock(z.why, Style.BODY, gapAfter = 1f, indent = 14f)
+            out += textBlock(z.math, Style.MUTED, gapAfter = 3f, indent = 14f)
+        }
         return out
+    }
+
+    const val SECTION_WHERE = "Where"
+    const val SECTION_WHY = "Why this area"
+    const val SECTION_INCIDENTS = "All incidents"
+    const val SECTION_NEXT = "Next drive recommendations"
+    const val SECTION_HUBS = "Candidate Wi-Fi hub sites"
+    const val MAX_INCIDENT_ROWS = 40
+
+    private fun peakText(i: Incident): String {
+        val v = i.drop.peakValue ?: return ""
+        return when (i.drop.metric) {
+            DropMetric.PING -> " ${v.roundToInt()} ms"
+            DropMetric.LOSS, DropMetric.OBSTRUCTION -> " ${DriveRules.pct(v)}"
+            DropMetric.LINK -> ""
+        }
     }
 
     private fun sessionLine(r: DriveReport, zone: TimeZone): String {
@@ -364,7 +364,8 @@ object DriveReportRenderer {
         c.save()
         c.clipRect(frame)
         c.drawRect(frame, fill(BLACK))
-        val pts = r.route + r.drops.mapNotNull { d -> d.latitude?.let { la -> d.longitude?.let { lo -> LatLon(la, lo) } } }
+        val pts = r.route + r.drops.mapNotNull { d -> d.latitude?.let { la -> d.longitude?.let { lo -> LatLon(la, lo) } } } +
+            r.spots.take(Hotspots.TOP_N).map { it.center }
         val box = bboxOf(pts)
         if (box == null) {
             val p = paint(MUTED, 9f)
@@ -442,19 +443,10 @@ object DriveReportRenderer {
             c.drawPath(path, stroke(BLACK, 4.2f))
             c.drawPath(path, stroke(WHITE, 2.2f))
         }
-        r.worst?.let { ws ->
-            if (ws.points.size >= 2) {
-                val path = Path()
-                ws.points.forEachIndexed { i, p -> if (i == 0) path.moveTo(px(p), py(p)) else path.lineTo(px(p), py(p)) }
-                c.drawPath(path, stroke(BLACK, 8f))
-                c.drawPath(path, stroke(BLUE, 5.5f))
-            }
-        }
-        // Link-drop pins.
-        r.drops.filter { it.metric == DropMetric.LINK && it.latitude != null && it.longitude != null }.forEach { d ->
-            val p = LatLon(d.latitude!!, d.longitude!!)
-            c.drawCircle(px(p), py(p), 4.2f, fill(BLACK))
-            c.drawCircle(px(p), py(p), 3.4f, stroke(BLUE, 1.6f))
+        // Every incident as a small blue dot.
+        r.incidents.mapNotNull { it.point }.forEach { p ->
+            c.drawCircle(px(p), py(p), 2.6f, fill(BLACK))
+            c.drawCircle(px(p), py(p), 1.9f, fill(BLUE))
         }
         // Start and stop markers.
         if (r.route.isNotEmpty()) {
@@ -467,21 +459,27 @@ object DriveReportRenderer {
             haloText(c, "Start", px(s) + 6f, py(s) + 3f, frame)
             haloText(c, "Stop", px(e) + 6f, py(e) + 3f, frame)
         }
-        // Label for the worst section.
-        r.worst?.let { ws ->
-            val p = ws.center
-            val label = "Needs most attention"
-            val lp = paint(WHITE, 7.5f, bold = true)
-            val tw = lp.measureText(label) + 10f
-            var bx = px(p) + 10f
-            var by = py(p) - 22f
-            bx = bx.coerceIn(left + 4f, left + w - tw - 4f - INSET_W)
-            by = by.coerceIn(top + 4f, top + h - 18f)
-            val rect = RectF(bx, by, bx + tw, by + 14f)
-            c.drawLine(px(p), py(p), rect.centerX(), rect.bottom, stroke(BLUE, 1f))
-            c.drawRect(rect, fill(BLACK))
-            c.drawRect(rect, stroke(BLUE, 1.2f))
-            c.drawText(label, rect.left + 5f, rect.bottom - 4f, lp)
+        // Hub sites: white rings with "H" numbers. Weak spots: numbered blue pins, opacity by score.
+        val hubs = r.hubs?.let { if (it.candidates.isNotEmpty()) it.candidates else it.provisional }.orEmpty()
+        hubs.forEach { hz ->
+            val x = px(hz.center); val y = py(hz.center)
+            c.drawCircle(x, y, 7f, fill(BLACK))
+            c.drawCircle(x, y, 7f, stroke(WHITE, 1.4f))
+            val tp = paint(WHITE, 6f, bold = true)
+            val label = "H${hz.number}"
+            c.drawText(label, x - tp.measureText(label) / 2f, y + 2.2f, tp)
+        }
+        val spots = r.spots.take(Hotspots.TOP_N)
+        val maxScore = spots.maxOfOrNull { it.score }?.takeIf { it > 0 } ?: 1.0
+        spots.asReversed().forEach { hs ->
+            val x = px(hs.center); val y = py(hs.center)
+            val alpha = (110 + 145 * (hs.score / maxScore)).toInt().coerceIn(110, 255)
+            c.drawCircle(x, y, 7.5f, fill(BLACK))
+            c.drawCircle(x, y, 6.5f, fill((alpha shl 24) or (BLUE and 0x00FFFFFF)))
+            c.drawCircle(x, y, 6.5f, stroke(WHITE, 1f))
+            val tp = paint(WHITE, 7.5f, bold = true)
+            val label = hs.number.toString()
+            c.drawText(label, x - tp.measureText(label) / 2f, y + 2.7f, tp)
         }
 
         drawScaleBar(c, left, top, h, z, sc, (box.minLat + box.maxLat) / 2.0)

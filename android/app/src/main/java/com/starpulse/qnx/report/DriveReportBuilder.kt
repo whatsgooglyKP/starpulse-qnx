@@ -28,6 +28,11 @@ object DriveReportBuilder {
         roadNamer: RoadNamer? = null,
         zone: TimeZone = TimeZone.getDefault(),
         dataLabel: String? = null,
+        /** Other saved drives (see [pastDrive]) for clustering and hub suitability across drives. */
+        pastDrives: List<DriveIncidents> = emptyList(),
+        /** County/state for a point, from the reverse geocoder's cache (null = omit). */
+        countyOf: ((Double, Double) -> String?)? = null,
+        driveId: String? = null,
     ): DriveReport {
         val notes = ArrayList<String>()
         fun inWin(t: Long) = sessionStartMs == null || sessionEndMs == null ||
@@ -40,7 +45,8 @@ object DriveReportBuilder {
         }
         val eventsIn = remote.eventsJson?.let { filterEvents(it, ::inWin) }
         val samples = phoneSamples.filter { inWin(it.timestampMs) }
-        val trailIn = trail.copy(points = trail.points.filter { inWin(it.timestampMs) }).let {
+        // GPS jump filter first, so distance, the route line, drop placement and clustering never see a jump.
+        val trailIn = trail.copy(points = GpsJumpFilter.filterPoints(trail.points.filter { inWin(it.timestampMs) })).let {
             it.copy(distanceMiles = trailMiles(it))
         }
         val incidents = phoneIncidents.filter { inWin(it.timestampUtcMs) }
@@ -59,11 +65,12 @@ object DriveReportBuilder {
         notes += base.notes
 
         // ---- ticks for analysis
-        val captureTicks = windowRemote.captureJsonl?.let { BlackBoxParsers.parseCaptureJsonl(it) }.orEmpty()
-        val phoneTicks = BlackBoxParsers.ticksFromPhone(samples)
+        val captureTicks = GpsJumpFilter.filterTicks(windowRemote.captureJsonl?.let { BlackBoxParsers.parseCaptureJsonl(it) }.orEmpty())
+        val phoneTicks = GpsJumpFilter.filterTicks(BlackBoxParsers.ticksFromPhone(samples))
         val trailTicks = BlackBoxParsers.ticksFromTrail(trailIn)
         val usedCapture = captureTicks.isNotEmpty()
         val rawTicks = (if (usedCapture) captureTicks else phoneTicks).sortedBy { it.timestampMs }
+        // The whole ride feed: every tick of the 250 ms QNX capture when present, else every phone sample.
         val ticks = DriveAnalysis.attachPositions(rawTicks, captureTicks + trailTicks + phoneTicks)
 
         val drops = when {
@@ -88,6 +95,30 @@ object DriveReportBuilder {
                 roadNamer?.roadName(p.lat, p.lon) ?: BlackBoxParsers.formatCoord(p.lat, p.lon)
             }
         }
+        // ---- incidents from the whole feed, clustered with every other saved drive
+        val thisId = driveId ?: ("session_" + (sessionStartMs ?: base.session.startMs ?: generatedAtMs))
+        val feedIncidents = Hotspots.incidents(thisId, drops, ticks)
+        val thisDrive = DriveIncidents(thisId, sessionStartMs ?: base.session.startMs ?: generatedAtMs, feedIncidents, route, ticks)
+        val drives = listOf(thisDrive) + pastDrives.filter { it.driveId != thisId }
+        val clusters = Hotspots.cluster(drives, zone)
+        val spotOf = HashMap<Incident, Hotspot>()
+        clusters.forEach { h -> h.incidents.forEach { spotOf[it] = h } }
+        (clusters.take(Hotspots.TOP_N) + listOfNotNull(clusters.firstOrNull { it.cls == SkyClass.OBSTRUCTION })).distinct().forEach { h ->
+            h.place = placeOf(h.center)
+            h.why = Hotspots.why(h)
+            h.math = Hotspots.math(h)
+        }
+        val namedIncidents = feedIncidents.map { i ->
+            val p = i.point
+            if (p == null) i else i.copy(drop = i.drop.copy(place = placeOf(p)))
+        }
+        val hubs = HubSites.evaluate(drives, zone)
+        (hubs.candidates + hubs.provisional).forEach { z -> z.place = placeOf(z.center) }
+        val county = route.getOrNull(route.size / 2)?.let { mid ->
+            placeOf(mid)
+            countyOf?.invoke(mid.lat, mid.lon)
+        }
+
         val worstStart = worst?.let { placeOf(it.start) }
         val worstEnd = worst?.let { placeOf(it.end) }
         val (findings, more) = DriveRules.findings(drops, worst) { d ->
@@ -113,8 +144,8 @@ object DriveReportBuilder {
             gpsSkewP95Ms = base.qnx.gpsSkewP95Ms,
             startHourLocal = startHour,
         )
-        val nextDrive = DriveRules.nextDrive(facts, worstStart)
-        val whereNext = DriveRules.whereNext(route, worst, startHour, ::placeOf)
+        val whereNext = DriveRules.recommendations(clusters, drives.size, route, feedIncidents, hubs, facts, zone, ::placeOf)
+        val nextDrive = whereNext.map { it.text }
         val lastKnownPlace = base.lastKnownPosition?.let { placeOf(LatLon(it.latitude, it.longitude)) }
 
         if (roadNamer != null && names.values.any { it.matches(COORD_RE) }) {
@@ -145,7 +176,29 @@ object DriveReportBuilder {
             qnx = base.qnx,
             sourcesUsed = base.sourcesUsed,
             notes = notes.distinct(),
+            incidents = namedIncidents,
+            spotNumberOf = namedIncidents.zip(feedIncidents).associate { (named, raw) -> named to spotOf[raw]?.number },
+            spots = clusters,
+            hubs = hubs,
+            drivesConsidered = drives.size,
+            county = county,
+            driveId = thisId,
         )
+    }
+
+    /**
+     * One saved drive from the phone's session log, run through the same pipeline (GPS jump
+     * filter, whole-feed drop detection, incident enrichment) so it can be clustered with this one.
+     */
+    fun pastDrive(id: String, startMs: Long, samples: List<SessionSample>, points: List<com.starpulse.qnx.route.RoutePoint>): DriveIncidents {
+        val trailPts = GpsJumpFilter.filterPoints(points)
+        val phone = GpsJumpFilter.filterTicks(BlackBoxParsers.ticksFromPhone(samples))
+        val ticks = DriveAnalysis.attachPositions(phone, BlackBoxParsers.ticksFromTrail(RouteTrail(points = trailPts)) + phone)
+        val drops = DriveAnalysis.detectDrops(ticks)
+        val route = trailPts.map { LatLon(it.lat, it.lon) }.ifEmpty {
+            ticks.filter { it.latitude != null }.map { LatLon(it.latitude!!, it.longitude!!) }
+        }
+        return DriveIncidents(id, startMs, Hotspots.incidents(id, drops, ticks), route, ticks)
     }
 
     private val COORD_RE = Regex("^-?\\d+\\.\\d+, -?\\d+\\.\\d+$")

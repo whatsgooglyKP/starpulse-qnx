@@ -83,17 +83,31 @@ class DriveRulesTest {
     }
 
     @Test
-    fun whereNext_redrivesWorstAtOtherTime_andExtendsNearestEnd() {
-        val route = (0..100).map { LatLon(28.80 + it * 0.002, -81.68) } // north, ~14 mi
-        val worstPts = route.subList(90, 97)
-        val worst = SegmentScore(0, 0L, 1L, worstPts, 0.5, 30.0, 0.0, 0.0, null, null, null, 90.0)
-        val out = DriveRules.whereNext(route, worst, startHourLocal = 9, placeOf = { p -> String.format("%.3f", p.lat) })
-        assertEquals(2, out.size)
-        assertTrue(out[0].text.startsWith("Re-drive") && out[0].text.contains("afternoon or evening"))
-        // Worst is near the end, so extend past the end, heading north.
-        assertTrue(out[1].text.contains("north past") && out[1].text.contains("ended"))
-        assertTrue(out[1].point!!.lat > route.last().lat)
-        assertEquals(DriveRules.EXTEND_MILES, DriveAnalysis.milesBetween(route.last(), out[1].point!!), 0.05)
+    fun recommendations_thinData_leadsWithRedriveAtOtherTime_andNeverExtendsCorridor() {
+        val tz = java.util.TimeZone.getTimeZone("America/New_York")
+        val t0 = 1_796_483_100_000L // Fri Dec 5 2026 10:05 EST (morning)
+        val route = (0..100).map { LatLon(28.80 + it * 0.002, -81.68) }
+        val ticks = route.mapIndexed { i, p ->
+            ReportTick(t0 + i * 1_000L, i !in 40..47, 35f, 0f, 0.002f, false, null, null, 38f, p.lat, p.lon, "test")
+        }
+        val drops = DriveAnalysis.detectDrops(ticks)
+        val inc = Hotspots.incidents("d1", drops, ticks)
+        val drive = DriveIncidents("d1", t0, inc, route, ticks)
+        val spots = Hotspots.cluster(listOf(drive), tz).onEach { it.place = "Test Rd" }
+        val hubs = HubSites.evaluate(listOf(drive), tz)
+        val out = DriveRules.recommendations(spots, 1, route, inc, hubs, facts(), tz) { "Test Rd" }
+        assertTrue(out.isNotEmpty() && out.size <= DriveRules.MAX_RECS)
+        assertTrue(out[0].text, out[0].text.startsWith("Not enough data yet (1 drive): re-drive the same route"))
+        assertTrue(out[0].text.contains("afternoon or evening"))
+        assertTrue(out[0].text.contains("(28.8"))
+        assertTrue(out.none { it.text.contains("continue about") || it.text.contains("Extend the corridor") })
+        assertTrue(out[0].why!!.contains("1 drive, low confidence"))
+    }
+
+    @Test
+    fun at_formatsNameAndFiveDecimals() {
+        assertEquals("Country Club Dr, Eustis (28.85712, -81.68534)", DriveRules.at("Country Club Dr, Eustis", LatLon(28.857123, -81.685341)))
+        assertEquals("(28.85712, -81.68534)", DriveRules.at("28.85712, -81.68534", LatLon(28.857123, -81.685341)))
     }
 
     @Test
@@ -108,5 +122,8 @@ class DriveRulesTest {
         val o = org.json.JSONObject("""{"name":"","address":{"road":"State Road 19","town":"Umatilla","county":"Lake County"}}""")
         assertEquals("State Road 19, Umatilla", NominatimRoadNamer.parse(o))
         assertEquals("28.8528,-81.6851", NominatimRoadNamer.key(28.852812, -81.685149))
+        val c = org.json.JSONObject("""{"address":{"road":"SR 19","county":"Lake County","ISO3166-2-lvl4":"US-FL"}}""")
+        assertEquals("Lake County, FL", NominatimRoadNamer.county(c))
+        assertEquals(null, NominatimRoadNamer.county(org.json.JSONObject("""{"address":{"road":"SR 19"}}""")))
     }
 }

@@ -38,6 +38,31 @@ class DriveReportSummaryTest {
         assertEquals(report.whereNext.first().text, o.getJSONArray("where_next").getJSONObject(0).getString("text"))
         assertTrue(o.getJSONArray("findings").length() in 1..DriveReportSummary.MAX_FINDINGS)
         assertEquals("TEST DATA — not a real drive", o.getString("data_label"))
+
+        // New sections, structured (name + lat/lon fields), within outage_monitor's validator limits.
+        assertEquals(2, o.getInt("v"))
+        assertTrue(o.getJSONArray("where_next").length() <= 4)
+        assertTrue(o.getJSONArray("findings").length() <= 12)
+        assertTrue(o.getJSONArray("next_drive").length() <= 12)
+        for (i in 0 until o.getJSONArray("next_drive").length()) assertTrue(o.getJSONArray("next_drive").getString(i).length <= 600)
+        assertTrue(o.getJSONArray("drops").length() <= 60)
+        val where = o.getJSONArray("where")
+        assertTrue(where.length() in 1..3)
+        val spot = where.getJSONObject(0)
+        assertEquals(1, spot.getInt("n"))
+        assertTrue(spot.has("name") && spot.has("lat") && spot.has("lon") && spot.has("why") && spot.has("math") && spot.has("confidence"))
+        assertEquals(spot.getDouble("lat"), Math.round(spot.getDouble("lat") * 1e5) / 1e5, 0.0)
+        val inc = o.getJSONArray("incidents")
+        assertEquals(report.incidents.size, inc.length() + o.getInt("incidents_omitted"))
+        assertEquals(report.incidents.size, o.getInt("incident_count"))
+        val i0 = inc.getJSONObject(0)
+        listOf("d", "t", "m", "s", "lat", "lon", "cls", "c").forEach { assertTrue(it, i0.has(it)) }
+        val hubs = o.getJSONObject("hubs")
+        assertTrue(hubs.getString("intro").contains("could host free public Wi-Fi"))
+        assertTrue(hubs.getString("status").startsWith("Not enough data yet: based on 1 drive"))
+        assertEquals(0, hubs.getJSONArray("candidates").length())
+        val rec = o.getJSONArray("recs").getJSONObject(0)
+        assertTrue(rec.has("name") && rec.has("lat") && rec.has("lon") && rec.has("why"))
     }
 
     @Test

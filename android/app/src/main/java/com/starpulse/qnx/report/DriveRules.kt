@@ -136,60 +136,136 @@ object DriveRules {
         return out.take(MAX_NEXT_DRIVE)
     }
 
-    // ------------------------------------------------------------ where to test next
+    // ------------------------------------------------------------ next drive recommendations
 
-    data class NextTest(val text: String, val point: LatLon?)
+    /** One recommendation. [point]/[name] are set when it applies to a place; [why] quotes measured data. */
+    data class NextTest(val text: String, val point: LatLon?, val name: String? = null, val why: String? = null)
 
-    /**
-     * 1) Re-drive the worst window at a different time of day.
-     * 2) The adjacent stretch just past whichever end of this drive sits closer to the worst window.
-     */
-    fun whereNext(
-        route: List<LatLon>,
-        worst: SegmentScore?,
-        startHourLocal: Int?,
-        placeOf: (LatLon) -> String,
-        extendMiles: Double = EXTEND_MILES,
-    ): List<NextTest> {
-        val out = ArrayList<NextTest>()
-        if (worst != null) {
-            val a = placeOf(worst.start)
-            val b = placeOf(worst.end)
-            val span = if (a == b) "the stretch near $a" else "$a to $b"
-            out += NextTest(
-                "Re-drive $span (about ${String.format(Locale.US, "%.1f", worst.distanceMiles)} mi) " +
-                    "${otherTimeOfDay(startHourLocal)} to confirm whether the drop repeats there.",
-                worst.center,
-            )
-        } else if (route.size >= 2) {
-            out += NextTest("Repeat this route once more to build a baseline; no window scored above zero.", null)
-        }
-        if (route.size >= 2) {
-            val first = route.first()
-            val last = route.last()
-            val nearEnd = worst == null ||
-                DriveAnalysis.milesBetween(worst.center, last) <= DriveAnalysis.milesBetween(worst.center, first)
-            val anchor = if (nearEnd) last else first
-            val inner = pointBack(route, fromEnd = nearEnd, miles = 1.5)
-            val bearing = DriveAnalysis.bearingDeg(inner, anchor)
-            val target = DriveAnalysis.project(anchor, bearing, extendMiles)
-            val verb = if (nearEnd) "ended" else "started"
-            out += NextTest(
-                "Extend the corridor: continue about ${extendMiles.roundToInt()} mi ${DriveAnalysis.compass(bearing)} past " +
-                    "${placeOf(anchor)}, where this drive $verb, toward ${placeOf(target)} (approximate). " +
-                    "That stretch was not covered on this drive.",
-                target,
-            )
+    const val MAX_RECS = 4
+
+    /** "Name (lat, lon)" with 5 decimals; just "(lat, lon)" when the name is itself a coordinate. */
+    fun at(name: String?, p: LatLon): String {
+        val c = BlackBoxParsers.formatCoord(p.lat, p.lon)
+        return if (name.isNullOrBlank() || name.matches(Regex("^-?\\d+\\.\\d+, -?\\d+\\.\\d+$"))) "($c)" else "$name ($c)"
+    }
+
+    /** Orders [spots] by nearest neighbour starting from [from]. */
+    fun nearestOrder(spots: List<Hotspot>, from: LatLon?): List<Hotspot> {
+        val left = spots.toMutableList()
+        val out = ArrayList<Hotspot>()
+        var cur = from ?: left.firstOrNull()?.center ?: return out
+        while (left.isNotEmpty()) {
+            val n = left.minByOrNull { DriveAnalysis.milesBetween(cur, it.center) }!!
+            out += n
+            left.remove(n)
+            cur = n.center
         }
         return out
     }
 
-    private fun pointBack(route: List<LatLon>, fromEnd: Boolean, miles: Double): LatLon {
-        val seq = if (fromEnd) route.asReversed() else route
-        val anchor = seq.first()
-        for (p in seq) if (DriveAnalysis.milesBetween(anchor, p) >= miles) return p
-        return seq.last()
+    private val TOD_ORDER = listOf("morning", "afternoon", "evening")
+
+    fun suggestTime(hit: Collection<String>): String {
+        val free = TOD_ORDER.filter { it !in hit }
+        return when {
+            hit.isEmpty() -> "at a different time of day"
+            free.isEmpty() -> "at another hour of the day"
+            else -> "in the ${free.joinToString(" or ")} (they were hit in the ${hit.sortedBy { TOD_ORDER.indexOf(it) }.joinToString(" and ")})"
+        }
     }
+
+    /**
+     * Next drive recommendations, built only from measured values. When data is thin (one drive),
+     * the first item is always to re-drive the same route at a different time of day.
+     */
+    fun recommendations(
+        spots: List<Hotspot>,
+        drivesConsidered: Int,
+        route: List<LatLon>,
+        incidents: List<Incident>,
+        hubs: HubSites.Result?,
+        facts: DriveFacts,
+        zone: java.util.TimeZone,
+        placeOf: (LatLon) -> String,
+    ): List<NextTest> {
+        val out = ArrayList<NextTest>()
+        val start = route.firstOrNull()
+        val priority = spots.filter { it.cls != SkyClass.OBSTRUCTION }.take(Hotspots.TOP_N)
+        val thin = drivesConsidered < 2
+
+        if (priority.isNotEmpty()) {
+            val order = nearestOrder(priority, start)
+            val hops = order.joinToString(" → ") { "spot ${it.number} ${at(it.place, it.center)}" }
+            val tod = order.flatMap { it.timesOfDay }.toSet()
+            val speeds = order.flatMap { it.incidents }.mapNotNull { it.speedMph }.filter { it > 1f }
+            val speedNote = if (speeds.size >= 2) {
+                " The drops came at ${speeds.min().roundToInt()}–${speeds.max().roundToInt()} mph (phone GPS); keep a similar speed so the passes compare."
+            } else ""
+            val lead = if (thin) "Not enough data yet (1 drive): re-drive the same route" else "Re-drive the clear-sky spots in this order"
+            val from = start?.let { " from your start at ${at(placeOf(it), it)}" } ?: ""
+            val first = order.first()
+            val topRanked = priority.first()
+            out += NextTest(
+                "$lead${from}, passing $hops, ${suggestTime(tod)}, to tell network load apart from location.$speedNote",
+                first.center, first.place,
+                "Starts at the nearest spot. Spot ${topRanked.number} ranks first with risk score ${String.format(Locale.US, "%.1f", topRanked.score)} " +
+                    "from ${Hotspots.outageWord(topRanked.incidents.size)} (${topRanked.confidence}).",
+            )
+            val once = priority.filter { it.drivesHit == 1 && it.drivesPassed >= 2 }
+            if (!thin && once.isNotEmpty()) {
+                val o = once.first()
+                out += NextTest(
+                    "Low confidence: ${once.joinToString(", ") { "spot ${it.number}" }} showed up on only 1 of ${o.drivesPassed} drives; one more pass shows whether ${if (once.size == 1) "it repeats" else "they repeat"}.",
+                    o.center, o.place, "Seen on 1 drive out of ${o.drivesPassed} that passed within 200 m.",
+                )
+            }
+        } else if (route.size >= 2) {
+            val mid = route[route.size / 2]
+            val what = if (spots.isEmpty()) "No outages were recorded" else "Every outage lined up with tree/overpass cover"
+            out += NextTest(
+                "$what on ${if (drivesConsidered <= 1) "this drive" else "$drivesConsidered drives"}. Re-drive the same route ${suggestTime(facts.startHourLocal?.let { listOf(hourBucket(it)) }.orEmpty())} to build a baseline.",
+                mid, placeOf(mid), "Midpoint of the recorded route; no clear-sky outage spot to target yet.",
+            )
+        }
+
+        val trees = incidents.filter { it.skyClass == SkyClass.OBSTRUCTION }
+        if (trees.isNotEmpty()) {
+            val short = trees.count { (it.drop.durationMs ?: 0L) < 5_000L }
+            val obsMax = trees.mapNotNull { it.obstructionMaxPct }.maxOrNull()
+            val treeSpot = spots.firstOrNull { it.cls == SkyClass.OBSTRUCTION }
+            val shortText = if (short == trees.size) "$short short outage${if (short == 1) "" else "s"}" else "${trees.size} outages ($short under 5 s)"
+            out += NextTest(
+                "$shortText lined up with tree/overpass cover" + (obsMax?.let { " (obstruction rose to ${pct(it)})" } ?: "") +
+                    ". That is expected for a roof-mounted dish and lower priority; focus on the longer drops with a clear sky.",
+                treeSpot?.center, treeSpot?.place,
+                "Classified from the dish's own outage cause when the feed has one, otherwise from its measured obstruction during each outage" +
+                    (obsMax?.let { " (peak ${pct(it)})" } ?: "") + ".",
+            )
+        }
+
+        val ref = hubs?.candidates?.firstOrNull() ?: hubs?.provisional?.firstOrNull()
+        if (ref != null) {
+            val label = if (ref.candidate) "hub site ${ref.number}" else "provisional clean stretch ${ref.number}"
+            out += NextTest(
+                "Use $label ${at(ref.place, ref.center)} as your clean reference stretch and a safe place to stop between passes.",
+                ref.center, ref.place, ref.why,
+            )
+        }
+
+        if (!facts.usedQnxCapture) {
+            out += NextTest(
+                "This report used the phone's own log. Start the laptop relay and QNX outage_monitor before driving so the 250 ms QNX capture, including the dish's own outage cause, is recorded.",
+                null,
+            )
+        }
+        if (facts.tickCount > 0 && facts.ticksWithGps < facts.tickCount * 0.8) {
+            val missing = 100.0 * (facts.tickCount - facts.ticksWithGps) / facts.tickCount
+            out += NextTest("GPS was missing on ${missing.roundToInt()}% of samples, so some outages could not be placed. Check Precise location permission and keep the screen on.", null)
+        }
+        return out.take(MAX_RECS)
+    }
+
+    private fun hourBucket(h: Int) = when { h < 12 -> "morning"; h < 17 -> "afternoon"; else -> "evening" }
 
     fun otherTimeOfDay(hour: Int?): String = when {
         hour == null -> "at a different time of day"
@@ -222,6 +298,5 @@ object DriveRules {
     const val OBSTRUCTION_ADVICE_PCT = 5f
     const val SKEW_ADVICE_MS = 1_000.0
     const val SHORT_DRIVE_MI = 2.0
-    const val EXTEND_MILES = 2.0
     const val MAX_NEXT_DRIVE = 4
 }

@@ -32,6 +32,16 @@ data class DriveReport(
     val qnx: QnxStats,
     val sourcesUsed: List<String>,
     val notes: List<String>,
+    /** Every incident found in this drive's whole feed (never capped). */
+    val incidents: List<Incident> = emptyList(),
+    /** Spot number (1 = highest ranked) of each incident's cluster, null when it has no GPS fix. */
+    val spotNumberOf: Map<Incident, Int?> = emptyMap(),
+    /** All clusters across saved drives, ranked; the report shows the top [Hotspots.TOP_N]. */
+    val spots: List<Hotspot> = emptyList(),
+    val hubs: HubSites.Result? = null,
+    val drivesConsidered: Int = 1,
+    val county: String? = null,
+    val driveId: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("report", "starpulse_drive_report")
@@ -104,6 +114,9 @@ data class DriveReport(
             put("gps_dish_skew_samples", qnx.gpsSkewSamples ?: JSONObject.NULL)
         })
         put("route", JSONArray().apply { route.forEach { put(JSONArray().put(it.lat).put(it.lon)) } })
+        ReportSections.putAll(this, this@DriveReport, maxIncidents = Int.MAX_VALUE)
+        // Structured recommendations replace the old where_to_test_next text-only list.
+        put("where_to_test_next", JSONArray().apply { whereNext.forEach { put(ReportSections.recJson(it)) } })
     }
 
     private fun segmentJson(s: SegmentScore) = JSONObject().apply {

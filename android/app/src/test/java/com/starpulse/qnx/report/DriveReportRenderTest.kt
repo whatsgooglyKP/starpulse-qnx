@@ -31,18 +31,30 @@ class DriveReportRenderTest {
         val order = listOf(
             DriveReport.TITLE,
             "[map]",
-            "START-TO-STOP TIMELINE AND FINDINGS",
-            "SECTION NEEDING THE MOST ATTENTION",
-            "FOR YOUR NEXT DRIVE",
-            "WHERE TO TEST NEXT",
-            "LAST KNOWN POSITION",
+            "WHERE",
+            "WHY THIS AREA",
+            "ALL INCIDENTS",
+            "NEXT DRIVE RECOMMENDATIONS",
+            "CANDIDATE WI-FI HUB SITES",
         )
         val idx = order.map { label -> text.indexOfFirst { it == label || it.startsWith(label) } }
         assertTrue("sections missing or out of order: $idx", idx.all { it >= 0 } && idx == idx.sorted())
         assertTrue(text.none { it.contains("Black Box", ignoreCase = true) })
-        assertTrue(text.any { it.contains(DriveReport.FLAG_SENTENCE_PREFIX) })
-        assertTrue(text.any { it.startsWith("Score per 0.5-mi window") })
-        assertTrue(DriveReportRenderer.pageCount(report) <= 2)
+        // Only the five sections (plus title, header and map): no timeline, findings or generic advice.
+        val sections = text.filter { it.isNotEmpty() && it == it.uppercase() && it.any(Char::isLetter) && it != DriveReport.TITLE.uppercase() }
+        assertEquals(listOf("WHERE", "WHY THIS AREA", "ALL INCIDENTS", "NEXT DRIVE RECOMMENDATIONS", "CANDIDATE WI-FI HUB SITES"),
+            sections.filter { s -> order.contains(s) })
+        assertTrue(text.none { it.startsWith("START-TO-STOP") || it == "FOR YOUR NEXT DRIVE" || it == "LAST KNOWN POSITION" })
+        assertTrue(text.any { it.contains("Based on 1 drive") })
+        assertTrue(text.any { it.startsWith("Risk score ") })
+        assertTrue(text.any { it.startsWith("It had ") })
+        assertTrue(text.any { it.contains("Not enough data yet: based on 1 drive") })
+        assertTrue(text.none { it.contains("continue about") })
+        assertTrue(text.none { Regex("\\bAI\\b").containsMatchIn(it) })
+        // Every incident from the whole feed is in the report, none dropped by a cap.
+        assertEquals(report.incidents.size, report.toJson().getInt("incident_count"))
+        assertTrue(report.incidents.size >= report.findings.size)
+        assertTrue(DriveReportRenderer.pageCount(report) <= 3)
         assertEquals(DriveReport.FOOTER, "Informational drive record — not an emergency or rescue service. Map data © OpenStreetMap contributors.")
 
         val pages = DriveReportRenderer.renderPageBitmaps(report, tiles = null, scale = 1f)

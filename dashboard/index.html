@@ -104,6 +104,12 @@ footer{padding:6px 22px;color:var(--mute);font-size:11px;letter-spacing:.1em;tex
 .worst{border:1px solid var(--blue);border-radius:6px;padding:10px 12px;font-size:13px;line-height:1.5}
 .worst .h{font-weight:800}
 .worst .f{margin-top:6px;font-size:11px;color:var(--mute)}
+.eng{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px}.eng button{padding:6px 12px;font-size:11px}
+.rdetail .math{font-size:11px;color:var(--mute);font-family:var(--mono);margin-top:2px}
+table.inc{width:100%;border-collapse:collapse;font-size:11.5px;font-family:var(--mono)}
+table.inc th{text-align:left;color:var(--blue);font-size:10px;letter-spacing:.12em;border-bottom:1px solid var(--line);padding:4px 6px}
+table.inc td{border-bottom:1px solid var(--line);padding:4px 6px;vertical-align:top}
+ul.hubs{list-style:none;padding-left:0}ul.hubs li{border:1px solid var(--line);border-left:3px solid #FFFFFF;border-radius:6px;padding:8px 10px;margin-bottom:8px}
 .rfoot{margin-top:22px;padding-top:10px;border-top:1px solid var(--line);font-size:11px;color:var(--mute)}
 .rempty{display:flex;align-items:center;justify-content:center;height:100%;padding:30px;text-align:center;color:var(--mute);font-size:14px;letter-spacing:.04em}
 @media(max-width:1000px){.reports{grid-template-columns:1fr;height:auto}.rlist{max-height:40vh;border-right:none;border-bottom:1px solid var(--line)}.stats{grid-template-columns:repeat(3,1fr)}}
@@ -495,9 +501,115 @@ function renderReports(){
   renderDetail(reports.filter(function(r){return r.id===selectedId;})[0]||null);
 }
 
+function fmtLL(lat,lon){return isNum(lat)&&isNum(lon)?(lat.toFixed(5)+", "+lon.toFixed(5)):"";}
+function atLL(name,lat,lon){var c=fmtLL(lat,lon);if(!c)return str(name)||"no GPS fix";var n=str(name);return (n&&!/^-?\d+\.\d+, -?\d+\.\d+$/.test(n))?(n+" ("+c+")"):("("+c+")");}
+function zoneTime(ms,tz,sec){
+  if(!isNum(ms))return "—";
+  try{return new Intl.DateTimeFormat("en-US",{timeZone:tz||"America/New_York",hour:"numeric",minute:"2-digit",second:sec?"2-digit":undefined,timeZoneName:"short"}).format(new Date(ms));}
+  catch(e){return new Date(ms).toLocaleTimeString();}
+}
+var METRIC_LABEL={link_state:"Dish disconnected",ping_ms:"Ping high",drop_rate:"Packet loss high",obstruction:"Sky view blocked"};
+var CLS_LABEL={clear_sky:"clear sky",obstruction:"likely trees/overpass",unknown:""};
+function arr(x){return Array.isArray(x)?x:[];}
+function peakText(i){if(!isNum(i.pk))return "";return i.m==="ping_ms"?(" "+i.pk.toFixed(0)+" ms"):(i.m==="link_state"?"":(" "+i.pk.toFixed(1)+"%"));}
+function hubList(r){var h=r.hubs&&typeof r.hubs==="object"?r.hubs:null;if(!h)return [];var c=arr(h.candidates);return c.length?c:arr(h.provisional);}
+
+// Engineer download: one row/feature per incident, built in the browser from the stored report JSON.
+function engineerRows(r){
+  var tz=str(r.time_zone)||"America/New_York",id=str(r.drive_id)||str(r.id);
+  var inc=arr(r.incidents);
+  if(!inc.length){ // older report: fall back to its drops list (fewer fields)
+    inc=arr(r.drops).map(function(d){return {d:id,t:d.t_ms,m:d.metric,pk:d.peak,s:isNum(d.duration_ms)?d.duration_ms/1000:null,lat:d.lat,lon:d.lon,pl:d.place,obs:d.obstruction_pct};});
+  }
+  return inc.map(function(i){
+    return {drive_id:str(i.d)||id,time_utc:isNum(i.t)?new Date(i.t).toISOString():"",time_local:zoneTime(i.t,tz,true),
+      lat:i.lat,lon:i.lon,place:str(i.pl),duration_s:i.s,metric:str(i.m),peak_value:i.pk,packet_loss_pct:i.loss,ping_ms:i.ping,
+      obstruction_pct:i.obs,speed_mph_phone_gps:i.mph,heading_deg:i.hdg,sky_class:str(i.cls),class_basis:str(i.cb),
+      dish_outage_cause:str(i.cause),cluster_id:i.c,cluster_risk_score:i.cs};
+  });
+}
+var ENG_COLS=["drive_id","time_utc","time_local","lat","lon","place","duration_s","metric","peak_value","packet_loss_pct","ping_ms","obstruction_pct","speed_mph_phone_gps","heading_deg","sky_class","class_basis","dish_outage_cause","cluster_id","cluster_risk_score"];
+function csvCell(v){if(v==null)return "";var s=String(v);return /[",\n]/.test(s)?('"'+s.replace(/"/g,'""')+'"'):s;}
+function download(name,mime,text){var b=new Blob([text],{type:mime}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},500);}
+function exportCsv(r){
+  var rows=engineerRows(r);
+  var out=[ENG_COLS.join(",")].concat(rows.map(function(o){return ENG_COLS.map(function(k){return csvCell(o[k]);}).join(",");}));
+  download("starpulse_incidents_"+(str(r.id)||"report")+".csv","text/csv",out.join("\n")+"\n");
+}
+function exportGeoJson(r){
+  var feats=engineerRows(r).filter(function(o){return isNum(o.lat)&&isNum(o.lon);}).map(function(o){
+    return {type:"Feature",geometry:{type:"Point",coordinates:[o.lon,o.lat]},properties:Object.assign({layer:"incidents"},o)};});
+  arr(r.where).forEach(function(s){if(isNum(s.lat)&&isNum(s.lon))feats.push({type:"Feature",geometry:{type:"Point",coordinates:[s.lon,s.lat]},
+    properties:{layer:"weak_spots",n:s.n,name:s.name,label:s.label,score:s.score,math:s.math,why:s.why,confidence:s.confidence,incidents:s.incidents,drives_hit:s.drives_hit,drives_passed:s.drives_passed}});});
+  var h=r.hubs&&typeof r.hubs==="object"?r.hubs:{};
+  arr(h.candidates).concat(arr(h.provisional)).forEach(function(z){if(isNum(z.lat)&&isNum(z.lon))feats.push({type:"Feature",geometry:{type:"Point",coordinates:[z.lon,z.lat]},
+    properties:{layer:"hub_zones",n:z.n,name:z.name,candidate:!!z.candidate,score:z.score,wilson_lb:z.wilson_lb,drive_factor:z.drive_factor,clean:z.clean,samples:z.samples,drives:z.drives,miles:z.miles,why:z.why,math:z.math}});});
+  download("starpulse_incidents_"+(str(r.id)||"report")+".geojson","application/geo+json",JSON.stringify({type:"FeatureCollection",features:feats},null,1));
+}
+
 function renderDetail(r){
   var d=$("rDetail");d.textContent="";
   if(!r){d.appendChild(el("div","rempty","No drive reports yet. Tap Generate Report in the app after a drive."));return;}
+  if(!Array.isArray(r.where)){renderLegacy(r,d);return;}
+  var tz=str(r.time_zone)||"America/New_York";
+  var h=el("h1",null,str(r.title)||"StarPulse QNX Drive Report");
+  if(typeof r.data_label==="string"&&r.data_label)h.appendChild(el("span","badge",r.data_label));
+  d.appendChild(h);
+  var meta=el("div","meta",str(r.header)||sessionLine(r));
+  d.appendChild(meta);
+  var eng=el("div","eng");
+  var b1=el("button","ghost","Download for engineers · CSV"),b2=el("button","ghost","GeoJSON");
+  b1.onclick=function(){exportCsv(r);};b2.onclick=function(){exportGeoJson(r);};
+  eng.appendChild(b1);eng.appendChild(b2);
+  eng.appendChild(el("span","note"," one row per incident ("+(isNum(r.incident_count)?r.incident_count:arr(r.incidents).length)+")"+(r.incidents_omitted>0?(", "+r.incidents_omitted+" not carried in this POST"):"")));
+  d.appendChild(eng);
+  d.appendChild(drawReportMap(r));
+
+  var spots=r.where.filter(function(s){return s&&typeof s==="object";});
+  d.appendChild(el("h3",null,"Where"));
+  if(spots.length){var ol=el("ol","spots");spots.forEach(function(s){
+    var li=el("li",null,atLL(s.name,s.lat,s.lon)+" · "+(s.incidents===1?"1 outage":(s.incidents+" outages"))+" · "+str(s.label)+" · "+str(s.confidence)+(str(s.when)?" · "+s.when:""));
+    if(isNum(s.n))li.value=s.n;ol.appendChild(li);});d.appendChild(ol);}
+  else d.appendChild(el("div","note",arr(r.incidents).length?"No outage had a GPS fix, so no spot could be placed.":"No outages were recorded."));
+
+  d.appendChild(el("h3",null,"Why this area"));
+  if(spots.length){var ow=el("ol","spots");spots.forEach(function(s){
+    var li=el("li",null,str(s.why));li.appendChild(el("div","math",str(s.math)));if(isNum(s.n))li.value=s.n;ow.appendChild(li);});d.appendChild(ow);}
+  else d.appendChild(el("div","note","Nothing to explain yet: no spot was placed."));
+
+  d.appendChild(el("h3",null,"All incidents"));
+  var inc=arr(r.incidents);
+  if(inc.length){
+    var t=el("table","inc"),hd=el("tr");["Time","Metric","Peak","Duration","Place","Spot","Sky"].forEach(function(x){hd.appendChild(el("th",null,x));});t.appendChild(hd);
+    inc.forEach(function(i){var tr=el("tr");
+      [zoneTime(i.t,tz,true),METRIC_LABEL[i.m]||str(i.m),peakText(i).trim()||"—",isNum(i.s)?(i.s.toFixed(1)+" s"):"—",atLL(i.pl,i.lat,i.lon),
+       isNum(i.c)?String(i.c):"—",(CLS_LABEL[i.cls]||"")+(str(i.cause)?(" · dish: "+i.cause):"")].forEach(function(x){tr.appendChild(el("td",null,x));});
+      t.appendChild(tr);});
+    d.appendChild(t);
+    if(r.incidents_omitted>0)d.appendChild(el("div","note","+"+r.incidents_omitted+" more in the engineer download on the phone's saved JSON."));
+  }else d.appendChild(el("div","note","No threshold crossings in the whole feed for this drive."));
+
+  d.appendChild(el("h3",null,"Next drive recommendations"));
+  var recs=arr(r.recs).length?arr(r.recs):arr(r.where_next);
+  recs=recs.filter(function(x){return x&&typeof x.text==="string";});
+  if(recs.length){var orc=el("ol");recs.forEach(function(x){
+    var c=fmtLL(x.lat,x.lon),txt=x.text+(c&&x.text.indexOf(c)<0?(" · "+atLL(x.name,x.lat,x.lon)):"");
+    var li=el("li",null,txt);if(str(x.why))li.appendChild(el("div","math","Why: "+x.why));orc.appendChild(li);});d.appendChild(orc);}
+  else d.appendChild(el("div","note","Record a drive with GPS to get a recommendation."));
+
+  d.appendChild(el("h3",null,"Candidate Wi-Fi hub sites"));
+  var hb=r.hubs&&typeof r.hubs==="object"?r.hubs:{};
+  if(str(hb.intro))d.appendChild(el("div",null,hb.intro));
+  if(str(hb.status))d.appendChild(el("div","note",hb.status));
+  var hl=hubList(r);
+  if(hl.length){var oh=el("ul","hubs");hl.forEach(function(z){
+    var li=el("li");li.appendChild(el("b",null,"H"+z.n+" "+atLL(z.name,z.lat,z.lon)+" · "+repNum(z.miles,1," mi")+" · suitability "+repNum(z.score,2)+(z.candidate?" (candidate)":" (provisional)")));
+    li.appendChild(el("div",null,str(z.why)));li.appendChild(el("div","math",str(z.math)));oh.appendChild(li);});d.appendChild(oh);}
+  d.appendChild(el("div","rfoot","Informational drive record — not an emergency or rescue service. Map data © OpenStreetMap contributors. Source: "+(str(r.source)||"—")));
+}
+
+/** Reports posted before schema 2 (no "where" array) keep their original layout. */
+function renderLegacy(r,d){
   var h=el("h1",null,str(r.title)||"StarPulse QNX Drive Report");
   if(typeof r.data_label==="string"&&r.data_label)h.appendChild(el("span","badge",r.data_label));
   d.appendChild(h);
@@ -557,8 +669,14 @@ function drawReportMap(r){
   s.appendChild(svg("rect",{x:0,y:0,width:MW,height:MH,fill:"#000"}));
   var route=pairs(r.route),wp=r.worst?pairs(r.worst.points):[];
   var dpts=(Array.isArray(r.drops)?r.drops:[]).filter(function(x){return x&&isNum(x.lat)&&isNum(x.lon);});
-  var wn=(Array.isArray(r.where_next)?r.where_next:[]).filter(function(x){return x&&isNum(x.lat)&&isNum(x.lon);});
-  var all=route.concat(wp,dpts.map(function(x){return [x.lat,x.lon];}),wn.map(function(x){return [x.lat,x.lon];}));
+  var v2=Array.isArray(r.where);
+  var wn=v2?[]:(Array.isArray(r.where_next)?r.where_next:[]).filter(function(x){return x&&isNum(x.lat)&&isNum(x.lon);});
+  if(v2)wp=[];
+  var spots=v2?r.where.filter(function(x){return x&&isNum(x.lat)&&isNum(x.lon);}):[];
+  var hubs=v2?hubList(r).filter(function(x){return x&&isNum(x.lat)&&isNum(x.lon);}):[];
+  var incs=v2?arr(r.incidents).filter(function(x){return x&&isNum(x.lat)&&isNum(x.lon);}):[];
+  if(v2)dpts=[];
+  var all=route.concat(wp,dpts.map(function(x){return [x.lat,x.lon];}),wn.map(function(x){return [x.lat,x.lon];}),spots.map(function(x){return [x.lat,x.lon];}),incs.map(function(x){return [x.lat,x.lon];}));
   if(!all.length){
     var t=svg("text",{x:MW/2,y:MH/2,fill:"#8A94A6","text-anchor":"middle","font-size":16});t.textContent="No GPS route was recorded in this session.";s.appendChild(t);
     box.appendChild(s);return box;
@@ -600,6 +718,19 @@ function drawReportMap(r){
   path(wp,"#000000",18);path(wp,"#1A73E8",13);
   dpts.filter(function(x){return x.metric==="link_state";}).forEach(function(x){
     s.appendChild(svg("circle",{cx:X(x.lon).toFixed(1),cy:Y(x.lat).toFixed(1),r:5.5,fill:"#000",stroke:"#1A73E8","stroke-width":2.2}));
+  });
+  incs.forEach(function(x){s.appendChild(svg("circle",{cx:X(x.lon).toFixed(1),cy:Y(x.lat).toFixed(1),r:3.2,fill:"#1A73E8",stroke:"#000","stroke-width":1}));});
+  hubs.forEach(function(z){
+    var cx=X(z.lon).toFixed(1),cy=Y(z.lat).toFixed(1);
+    s.appendChild(svg("circle",{cx:cx,cy:cy,r:10,fill:"#000",stroke:"#FFFFFF","stroke-width":1.8}));
+    var ht=svg("text",{x:cx,y:(+cy+4).toFixed(1),fill:"#fff","text-anchor":"middle","font-size":9.5,"font-weight":800});ht.textContent="H"+z.n;s.appendChild(ht);
+  });
+  var maxS=Math.max.apply(null,spots.map(function(x){return isNum(x.score)?x.score:0;}).concat([1e-9]));
+  spots.slice().reverse().forEach(function(x){
+    var cx=X(x.lon).toFixed(1),cy=Y(x.lat).toFixed(1),op=0.45+0.55*((isNum(x.score)?x.score:0)/maxS);
+    s.appendChild(svg("circle",{cx:cx,cy:cy,r:12,fill:"#000"}));
+    s.appendChild(svg("circle",{cx:cx,cy:cy,r:10.5,fill:"#1A73E8","fill-opacity":op.toFixed(2),stroke:"#fff","stroke-width":1.6}));
+    var nt=svg("text",{x:cx,y:(+cy+4.5).toFixed(1),fill:"#fff","text-anchor":"middle","font-size":13,"font-weight":800});nt.textContent=String(x.n);s.appendChild(nt);
   });
   wn.forEach(function(x,i){
     var cx=X(x.lon).toFixed(1),cy=Y(x.lat).toFixed(1);

@@ -24,6 +24,10 @@ object DriveReportSummary {
     const val MAX_FINDINGS = 8
     const val MAX_NEXT_DRIVE = 6
     const val MAX_BYTES = 60_000 // the bridge accepts up to 64 KiB
+    /** Incidents carried in the POST; the rest are counted in incidents_omitted. Shrinks if the body is too big. */
+    const val MAX_INCIDENTS = 150
+    /** outage_monitor's validator allows at most 4 where_next items. */
+    const val MAX_WHERE_NEXT = 4
 
     fun sessionId(report: DriveReport): String = "sess-" + (report.sessionStartMs ?: report.generatedAtMs)
 
@@ -47,13 +51,13 @@ object DriveReportSummary {
     private fun etLabel(ms: Long?, zone: TimeZone): String? =
         ms?.let { SimpleDateFormat("EEE, MMM d, yyyy h:mm a z", Locale.US).apply { timeZone = zone }.format(Date(it)) }
 
-    fun toJson(report: DriveReport): JSONObject {
+    fun toJson(report: DriveReport, maxIncidents: Int = MAX_INCIDENTS): JSONObject {
         val zone = TimeZone.getTimeZone(report.zoneId)
         val start = report.sessionStartMs
         val stop = report.sessionEndMs
         val s = report.summary
         val o = JSONObject()
-        o.put("v", 1)
+        o.put("v", 2)
         o.put("id", sessionId(report))
         o.put("title", DriveReport.TITLE)
         o.put("generated_ms", report.generatedAtMs)
@@ -110,17 +114,17 @@ object DriveReportSummary {
         o.put("findings", JSONArray().apply { report.findings.take(MAX_FINDINGS).forEach { put(clip(it.text, 380)) } })
         o.put("next_drive", JSONArray().apply { report.nextDrive.take(MAX_NEXT_DRIVE).forEach { put(clip(it, 580)) } })
         o.put("where_next", JSONArray().apply {
-            report.whereNext.take(3).forEach { n ->
-                put(JSONObject().put("text", clip(n.text, 580))
-                    .put("lat", n.point?.lat?.let { round(it, 5) } ?: JSONObject.NULL)
-                    .put("lon", n.point?.lon?.let { round(it, 5) } ?: JSONObject.NULL))
-            }
+            report.whereNext.take(MAX_WHERE_NEXT).forEach { n -> put(ReportSections.recJson(n).put("text", clip(n.text, 580))) }
         })
         val lk = report.lastKnown
         o.put("last_known", if (lk == null) JSONObject.NULL else JSONObject().apply {
             put("lat", round(lk.latitude, 5)); put("lon", round(lk.longitude, 5))
             put("place", report.lastKnownPlace ?: JSONObject.NULL)
             put("t_ms", lk.timestampMs ?: JSONObject.NULL)
+        })
+        ReportSections.putAll(o, report, maxIncidents)
+        o.put("recs", JSONArray().apply {
+            report.whereNext.take(MAX_WHERE_NEXT).forEach { n -> put(ReportSections.recJson(n).put("text", clip(n.text, 580))) }
         })
         return o
     }
@@ -132,9 +136,16 @@ object DriveReportSummary {
      * the route is thinned further rather than dropping the report.
      */
     fun payload(report: DriveReport): ByteArray {
-        var json = toJson(report)
-        var keep = MAX_ROUTE_POINTS
+        var maxInc = MAX_INCIDENTS
+        var json = toJson(report, maxInc)
         var bytes = json.toString().toByteArray(Charsets.UTF_8)
+        // Shed incidents first (the count of omitted ones is kept), then thin the route.
+        while (bytes.size > MAX_BYTES && maxInc > 20) {
+            maxInc /= 2
+            json = toJson(report, maxInc)
+            bytes = json.toString().toByteArray(Charsets.UTF_8)
+        }
+        var keep = MAX_ROUTE_POINTS
         while (bytes.size > MAX_BYTES && keep > 20) {
             keep /= 2
             val thin = downsample(report.route, keep)
