@@ -2,11 +2,16 @@ package com.starpulse.qnx
 
 import android.app.Application
 import android.content.Context
+import android.location.Location
+import android.location.LocationManager
+import android.os.SystemClock
 import com.starpulse.qnx.data.SettingsStore
+import com.starpulse.qnx.network.StarlinkSnapshot
 import com.starpulse.qnx.report.SessionLog
 import com.starpulse.qnx.report.SessionSample
 import com.starpulse.qnx.route.RoutePoint
 import com.starpulse.qnx.route.RouteTrail
+import com.starpulse.qnx.sensors.VehicleSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -117,6 +122,9 @@ class StarPulseViewModelResetTest {
         assertEquals("sk-test-key", reloaded.cloudApiKey)
         assertNull(vm.discoveredHost.value)
         assertTrue(vm.route.value.points.isEmpty())
+        assertNull(vm.session.value)
+        assertEquals(ReportUiState.Idle, vm.reportState.value)
+        assertTrue(vm.signalDrops.value.isEmpty())
 
         assertTrue(fileA.exists())
         assertTrue(fileB.exists())
@@ -188,5 +196,105 @@ class StarPulseViewModelResetTest {
         } finally {
             vm.stopStreaming()
         }
+    }
+
+    @Test
+    fun resetClearsLiveTelemetryAndIgnoresStaleWrites() {
+        val app = app()
+        val dir = sessionsDir(app)
+        val savedId = writeFinishedSession(dir, t0)
+
+        val vm = StarPulseViewModel(app)
+        vm.starlinkClient.replaceSnapshotForTest(
+            StarlinkSnapshot(
+                connected = true,
+                status = "live",
+                bridgeReachable = true,
+                downlinkMbps = 95f,
+                uplinkMbps = 12f,
+                popPingLatencyMs = 31f,
+                popPingDropRate = 0.01f,
+                fractionObstructed = 0.02f,
+                currentlyObstructed = false,
+                uptimeS = 3_600L,
+                softwareVersion = "2026.1",
+                deviceId = "ut-dish",
+            ),
+        )
+        vm.vehicleStreamer.replaceSnapshotForTest(
+            VehicleSnapshot(
+                streaming = false,
+                hasFix = true,
+                locationProvider = LocationManager.GPS_PROVIDER,
+                latitude = 28.51,
+                longitude = -81.32,
+                speedMps = 20f,
+                bearingDeg = 45f,
+                gForce = 0.12f,
+                pitchDeg = 1f,
+                rollDeg = 2f,
+                yawDeg = 90f,
+                yawRateDps = 3f,
+                imuAvailable = true,
+                packetsSent = 42,
+            ),
+        )
+        val staleEpoch = vm.starlinkClient.epochForTest()
+
+        assertTrue(vm.resetForNewDrive())
+
+        val sl = vm.starlinkClient.snapshot.value
+        assertFalse(sl.connected)
+        assertFalse(sl.bridgeReachable)
+        assertEquals(StarlinkSnapshot.STATUS_AWAITING, sl.status)
+        assertNull(sl.downlinkMbps)
+        assertNull(sl.uplinkMbps)
+        assertNull(sl.popPingLatencyMs)
+        assertNull(sl.popPingDropRate)
+        assertNull(sl.fractionObstructed)
+        assertNull(sl.softwareVersion)
+        assertNull(sl.deviceId)
+
+        val v = vm.vehicleStreamer.snapshot.value
+        assertFalse(v.streaming)
+        assertFalse(v.hasFix)
+        assertNull(v.latitude)
+        assertNull(v.longitude)
+        assertNull(v.speedMps)
+        assertNull(v.gForce)
+        assertNull(v.yawDeg)
+        assertEquals(0L, v.packetsSent)
+
+        assertNull(vm.session.value)
+        assertEquals(ReportUiState.Idle, vm.reportState.value)
+        assertTrue(vm.signalDrops.value.isEmpty())
+        assertTrue(vm.route.value.points.isEmpty())
+        assertTrue(vm.engine.incidents.value.isEmpty())
+        assertEquals("No incidents routed yet", vm.engine.lastRouteLog.value)
+        assertTrue(vm.savedSessions.value.any { it.id == savedId })
+
+        // A /starlink HTTP poll that finished after reset must not bring the last dish numbers back.
+        vm.starlinkClient.publishIfCurrentForTest(
+            staleEpoch,
+            StarlinkSnapshot(connected = true, status = "live", downlinkMbps = 80f),
+        )
+        assertFalse(vm.starlinkClient.snapshot.value.connected)
+        assertNull(vm.starlinkClient.snapshot.value.downlinkMbps)
+        assertEquals(StarlinkSnapshot.STATUS_AWAITING, vm.starlinkClient.snapshot.value.status)
+
+        // A GPS callback already queued on the main looper must not stick a fix either.
+        val loc = Location(LocationManager.GPS_PROVIDER).apply {
+            latitude = 28.6
+            longitude = -81.4
+            speed = 15f
+            bearing = 10f
+            accuracy = 3f
+            time = System.currentTimeMillis()
+            elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+        }
+        vm.vehicleStreamer.applyLocationForTest(loc)
+        assertFalse(vm.vehicleStreamer.snapshot.value.hasFix)
+        assertNull(vm.vehicleStreamer.snapshot.value.latitude)
+        assertNull(vm.vehicleStreamer.snapshot.value.speedMps)
     }
 }

@@ -135,6 +135,10 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
     private var dropsJob: Job? = null
     private var discoveryJob: Job? = null
 
+    /** Bumps when [resetForNewDrive] runs so the host field follows the cleared IP. */
+    private val _liveResetGeneration = MutableStateFlow(0)
+    val liveResetGeneration: StateFlow<Int> = _liveResetGeneration.asStateFlow()
+
     init {
         viewModelScope.launch {
             vehicleStreamer.snapshot.collect { v ->
@@ -158,12 +162,16 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         // Restore the last drive from disk. A session the app never stopped (killed, phone
         // restarted, laptop closed mid-drive) is closed at its last saved reading so
         // Generate Report works right away, with or without network.
+        val restoreGen = _liveResetGeneration.value
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { sessionLog.recoverUnfinished() }
             val list = runCatching { sessionLog.list() }.getOrDefault(emptyList())
             _savedSessions.value = list
             val latest = list.firstOrNull { it.stopMs != null }
-            if (latest != null && _session.value == null && !_streaming.value) {
+            // Skip auto-select if Reset for New Drive already ran while this was loading.
+            if (latest != null && _session.value == null && !_streaming.value &&
+                _liveResetGeneration.value == restoreGen
+            ) {
                 _session.value = RecordingSession(latest.startMs, latest.stopMs, latest.id, latest.recovered)
                 refreshDropsFromDisk(latest.id)
             }
@@ -176,7 +184,8 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Prepares the live UI for another drive: clears the saved laptop IP (so the next
-     * start rediscovers the relay), the map trail / outage pins, and live readouts.
+     * start rediscovers the relay), the map trail / outage pins, live dish and
+     * GPS/IMU readouts, the selected session, and the report summary.
      * Saved session files and reports are never deleted. An unfinished session is
      * finalized through [SessionLog] (same path as crash recovery), not discarded.
      * No-op while live streaming; the button is disabled then.
@@ -185,6 +194,8 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun resetForNewDrive(): Boolean {
         if (_streaming.value) return false
+        // Bump first so in-flight session restore / a late poll cannot undo the clear.
+        _liveResetGeneration.update { it + 1 }
         runCatching {
             if (sessionLog.activeId != null) {
                 sessionLog.end(System.currentTimeMillis())
@@ -194,8 +205,8 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         }
         val list = runCatching { sessionLog.list() }.getOrDefault(emptyList())
         _savedSessions.value = list
-        val latest = list.firstOrNull { it.stopMs != null }
-        _session.value = latest?.let { RecordingSession(it.startMs, it.stopMs, it.id, it.recovered) }
+        // Keep the saved-session list, but deselect so the HUD looks like a fresh ride.
+        _session.value = null
         settingsStore.update("", settings.value.cloudApiKey)
         _discoveredHost.value = null
         _discoveryNote.value = null
@@ -206,13 +217,8 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         starlinkClient.clearLiveReadings()
         _signalDrops.value = emptyList()
         _reportState.value = ReportUiState.Idle
-        _liveResetGeneration.update { it + 1 }
         return true
     }
-
-    /** Bumps when [resetForNewDrive] runs so the host field follows the cleared IP. */
-    private val _liveResetGeneration = MutableStateFlow(0)
-    val liveResetGeneration: StateFlow<Int> = _liveResetGeneration.asStateFlow()
 
     /** Test hook: seed a saved host, a discovered host and a trail without starting sensors. */
     internal fun seedLiveStateForTest(host: String, trail: RouteTrail, apiKey: String = "") {

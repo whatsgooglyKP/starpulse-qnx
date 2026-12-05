@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * One real /dev/starlink reading relayed by the QNX bridge. Every numeric field is nullable:
@@ -65,11 +66,15 @@ class QnxStarlinkClient(private val scope: CoroutineScope) {
 
     private var pollJob: Job? = null
     @Volatile private var host: String? = null
+    @Volatile private var pollConnection: HttpURLConnection? = null
+    // Bumped on stop/clear so an in-flight HTTP poll cannot write stale dish numbers back.
+    private val epoch = AtomicInteger(0)
 
     fun start(qnxHost: String?) {
         host = qnxHost
         if (pollJob?.isActive == true) return
-        pollJob = scope.launch(Dispatchers.IO) { pollLoop() }
+        val myEpoch = epoch.get()
+        pollJob = scope.launch(Dispatchers.IO) { pollLoop(myEpoch) }
     }
 
     fun updateHost(qnxHost: String?) {
@@ -77,25 +82,36 @@ class QnxStarlinkClient(private val scope: CoroutineScope) {
     }
 
     fun stop() {
-        pollJob?.cancel()
-        pollJob = null
+        invalidatePollers()
         _snapshot.value = StarlinkSnapshot(status = "Streaming stopped")
     }
 
-    /** Resets /dev/starlink readouts to the idle awaiting state. No-op while polling. */
+    /** Resets /dev/starlink readouts to the idle awaiting state. */
     fun clearLiveReadings() {
-        if (pollJob?.isActive == true) return
+        invalidatePollers()
         _snapshot.value = StarlinkSnapshot()
     }
 
-    private suspend fun pollLoop() {
+    private fun invalidatePollers() {
+        epoch.incrementAndGet()
+        pollJob?.cancel()
+        pollJob = null
+        runCatching { pollConnection?.disconnect() }
+        pollConnection = null
+    }
+
+    private fun publish(myEpoch: Int, value: StarlinkSnapshot) {
+        if (epoch.get() == myEpoch) _snapshot.value = value
+    }
+
+    private suspend fun pollLoop(myEpoch: Int) {
         var nextTick = SystemClock.elapsedRealtime()
-        while (currentCoroutineContext().isActive) {
+        while (currentCoroutineContext().isActive && epoch.get() == myEpoch) {
             val h = host
             if (h == null) {
-                _snapshot.value = StarlinkSnapshot(status = "Set QNX host IP to start polling")
+                publish(myEpoch, StarlinkSnapshot(status = "Set QNX host IP to start polling"))
             } else {
-                pollOnce(h)
+                pollOnce(h, myEpoch)
             }
             nextTick += POLL_PERIOD_MS
             val sleep = nextTick - SystemClock.elapsedRealtime()
@@ -103,7 +119,8 @@ class QnxStarlinkClient(private val scope: CoroutineScope) {
         }
     }
 
-    private fun pollOnce(h: String) {
+    private fun pollOnce(h: String, myEpoch: Int) {
+        if (epoch.get() != myEpoch) return
         val started = SystemClock.elapsedRealtime()
         var conn: HttpURLConnection? = null
         try {
@@ -114,31 +131,47 @@ class QnxStarlinkClient(private val scope: CoroutineScope) {
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
             }
+            pollConnection = conn
             val code = conn.responseCode
             if (code != HttpURLConnection.HTTP_OK) {
-                markUnreachable("HTTP $code from bridge", bridgeUp = true)
+                markUnreachable(myEpoch, "HTTP $code from bridge", bridgeUp = true)
                 return
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val rtt = SystemClock.elapsedRealtime() - started
-            _snapshot.value = parse(body, rtt)
+            publish(myEpoch, parse(body, rtt))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            markUnreachable(e.javaClass.simpleName + ": " + (e.message ?: "no route to bridge"), bridgeUp = false)
+            markUnreachable(myEpoch, e.javaClass.simpleName + ": " + (e.message ?: "no route to bridge"), bridgeUp = false)
         } finally {
+            if (pollConnection === conn) pollConnection = null
             conn?.disconnect()
         }
     }
 
-    private fun markUnreachable(reason: String, bridgeUp: Boolean) {
+    private fun markUnreachable(myEpoch: Int, reason: String, bridgeUp: Boolean) {
         // Drop every number: stale telemetry must never look live.
-        _snapshot.value = StarlinkSnapshot(
-            connected = false,
-            status = StarlinkSnapshot.STATUS_AWAITING,
-            bridgeReachable = bridgeUp,
-            lastError = reason,
+        publish(
+            myEpoch,
+            StarlinkSnapshot(
+                connected = false,
+                status = StarlinkSnapshot.STATUS_AWAITING,
+                bridgeReachable = bridgeUp,
+                lastError = reason,
+            ),
         )
+    }
+
+    /** Test hook: epoch captured before a stop/clear, used to simulate a late poll write. */
+    internal fun epochForTest(): Int = epoch.get()
+
+    /** Test hook: attempt to publish as a poll started in [myEpoch]. */
+    internal fun publishIfCurrentForTest(myEpoch: Int, value: StarlinkSnapshot) = publish(myEpoch, value)
+
+    /** Test hook: seed dish numbers without polling. */
+    internal fun replaceSnapshotForTest(value: StarlinkSnapshot) {
+        _snapshot.value = value
     }
 
     companion object {

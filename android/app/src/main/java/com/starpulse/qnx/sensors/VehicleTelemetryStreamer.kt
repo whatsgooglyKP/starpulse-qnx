@@ -192,17 +192,26 @@ class VehicleTelemetryStreamer(
     fun stop() {
         sendJob?.cancel()
         sendJob = null
+        // Drop the live flag first so a GPS/IMU callback already queued on the main
+        // looper cannot write the last drive's numbers back after unregistering.
+        _snapshot.update { it.copy(streaming = false, speedMps = null) }
         runCatching { locationManager.removeUpdates(locationListener) }
         sensorManager.unregisterListener(this)
-        resetSpeedFusion()
-        _snapshot.update { it.copy(streaming = false, speedMps = null) }
+        resetHardwareWorkState()
     }
 
     /** Clears speed, G-force and GPS readouts after a drive is stopped. No-op while streaming. */
     fun clearLiveReadings() {
         if (_snapshot.value.streaming) return
-        resetSpeedFusion()
+        resetHardwareWorkState()
         _snapshot.value = VehicleSnapshot()
+    }
+
+    private fun resetHardwareWorkState() {
+        resetSpeedFusion()
+        lastGpsFixElapsedNs = 0L
+        gravityInitialized = false
+        hasRotation = false
     }
 
     private fun resetSpeedFusion() {
@@ -215,6 +224,14 @@ class VehicleTelemetryStreamer(
         lastLinearMagMps2 = 0f
     }
 
+    /** Test hook: seed GPS/IMU numbers without starting hardware listeners. */
+    internal fun replaceSnapshotForTest(value: VehicleSnapshot) {
+        _snapshot.value = value
+    }
+
+    /** Test hook: run the real location path (no-ops when not streaming). */
+    internal fun applyLocationForTest(location: Location) = onLocation(location)
+
     // ------------------------------------------------------------------ location
 
     private val locationListener = object : LocationListener {
@@ -226,6 +243,7 @@ class VehicleTelemetryStreamer(
     }
 
     private fun onLocation(location: Location) {
+        if (!_snapshot.value.streaming) return
         val isGps = location.provider == LocationManager.GPS_PROVIDER
         val now = SystemClock.elapsedRealtimeNanos()
         if (isGps) {
@@ -260,6 +278,7 @@ class VehicleTelemetryStreamer(
     // ------------------------------------------------------------------ IMU
 
     override fun onSensorChanged(event: SensorEvent) {
+        if (!_snapshot.value.streaming) return
         when (event.sensor.type) {
             Sensor.TYPE_ROTATION_VECTOR -> {
                 SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
@@ -420,6 +439,7 @@ class VehicleTelemetryStreamer(
     }
 
     private fun publishFusedSpeed(nowNs: Long, force: Boolean) {
+        if (!_snapshot.value.streaming) return
         if (lastGpsSpeedMps == null || !_snapshot.value.hasFix) return
         if (!force && lastSpeedPublishNs != 0L && nowNs - lastSpeedPublishNs < SPEED_PUBLISH_INTERVAL_NS) {
             return
@@ -450,10 +470,14 @@ class VehicleTelemetryStreamer(
                         }
                         val bytes = buildPacket(_snapshot.value).toByteArray(Charsets.UTF_8)
                         socket.send(DatagramPacket(bytes, bytes.size, address, VEHICLE_UDP_PORT))
-                        _snapshot.update { it.copy(packetsSent = it.packetsSent + 1, lastSendError = null) }
+                        if (_snapshot.value.streaming) {
+                            _snapshot.update { it.copy(packetsSent = it.packetsSent + 1, lastSendError = null) }
+                        }
                     } catch (e: Exception) {
                         resolvedHost = null
-                        _snapshot.update { it.copy(lastSendError = e.javaClass.simpleName + ": " + (e.message ?: "")) }
+                        if (_snapshot.value.streaming) {
+                            _snapshot.update { it.copy(lastSendError = e.javaClass.simpleName + ": " + (e.message ?: "")) }
+                        }
                     }
                 }
                 nextTick += SEND_PERIOD_MS
@@ -463,7 +487,9 @@ class VehicleTelemetryStreamer(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            _snapshot.update { it.copy(lastSendError = e.javaClass.simpleName + ": " + (e.message ?: "")) }
+            if (_snapshot.value.streaming) {
+                _snapshot.update { it.copy(lastSendError = e.javaClass.simpleName + ": " + (e.message ?: "")) }
+            }
         } finally {
             socket?.close()
         }

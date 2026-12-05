@@ -120,6 +120,7 @@ class HybridOutageEngine(
      */
     fun clearLiveIncidents() {
         _incidents.value = emptyList()
+        _lastRouteLog.value = "No incidents routed yet"
         resetLinkState()
     }
 

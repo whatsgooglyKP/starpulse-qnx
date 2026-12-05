@@ -181,7 +181,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 starlinkLive = starlinkLive,
                 bridgeReachable = streaming && starlink.bridgeReachable,
                 vehicleStreaming = streaming && vehicle.udpTarget != null && vehicle.lastSendError == null,
-                gpsFix = vehicle.hasFix,
+                gpsFix = streaming && vehicle.hasFix,
                 cloudReady = cloudReady,
                 online = online,
                 outageActive = outageActive,
@@ -527,8 +527,8 @@ private fun PhoneReadoutsCard(streaming: Boolean, v: VehicleSnapshot, title: Str
         }
         Spacer(Modifier.height(12.dp))
         CamrySpeedometer(
-            speedMps = v.speedMps,
-            bearingDeg = v.bearingDeg,
+            speedMps = if (streaming) v.speedMps else null,
+            bearingDeg = if (streaming) v.bearingDeg else null,
             modifier = Modifier.padding(horizontal = 8.dp),
         )
     }
