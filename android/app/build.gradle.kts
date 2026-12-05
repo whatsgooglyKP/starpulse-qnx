@@ -17,7 +17,23 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Shared, PUBLIC debug-only key (android/keystore/README.md) so a debug APK built on any
+    // machine (Kevin's laptop, CI, another box) has the same signature and installs over the
+    // previous one. Never use it for a Play Store / release build.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = rootProject.file("keystore/starpulse-debug.jks")
+            storeType = "pkcs12"
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

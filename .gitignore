@@ -25,6 +25,8 @@ local.properties
 *.aab
 *.jks
 *.keystore
+# ...except the shared PUBLIC debug key (android/keystore/README.md)
+!android/keystore/starpulse-debug.jks
 
 # Real drive locations (geocode cache, trip logs): keep local, never commit
 data/
