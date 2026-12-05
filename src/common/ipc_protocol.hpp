@@ -30,7 +30,15 @@ enum PulseCode : std::int8_t {
     kPulseDropout     = static_cast<std::int8_t>(_PULSE_CODE_MINAVAIL + 1),
     kPulseHeartbeat   = static_cast<std::int8_t>(_PULSE_CODE_MINAVAIL + 2),
     kPulseVehicleFix  = static_cast<std::int8_t>(_PULSE_CODE_MINAVAIL + 3),
+    // starlink_rm poller -> outage_monitor: a fresh dish sample was just
+    // published to /dev/starlink. Pulse value = low 32 bits of the poller's
+    // ClockCycles() at publish time, so the monitor can measure hand-off latency.
+    kPulseDishSampleReady = static_cast<std::int8_t>(_PULSE_CODE_MINAVAIL + 4),
 };
+
+// outage_monitor registers its pulse channel under this name with
+// name_attach(); starlink_rm finds it with name_open() (both optional).
+constexpr const char kMonitorName[] = "starpulse_monitor";
 
 // Optional pulse value bits for obstruction pulses (12-wedge sky map).
 constexpr std::int32_t kPulseWedgeMask = 0x0FFF;

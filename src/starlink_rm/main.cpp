@@ -16,12 +16,34 @@
 //
 // Usage:
 //   starlink_rm [--host <ip>] [--port <port>] [--interval-ms <ms>] [--once]
+//               [--prio <n>] [--pulse-prio <n>] [--no-notify]
 //     --host         dish address (default 127.0.0.1, e.g. via ssh -R tunnel;
 //                    use 192.168.100.1 when the VM can route to the dish)
 //     --port         dish gRPC port (default 9200)
 //     --interval-ms  poll period for /dev/starlink (default 500)
 //     --once         poll once, print JSON to stdout, exit 0 if live else 1
 //                    (does not mount /dev/starlink, no root needed)
+//     --prio         SCHED_FIFO priority of the poller thread (default 19,
+//                    0 = default scheduling)
+//     --pulse-prio   priority of the data-ready pulse to outage_monitor
+//                    (default 18 = the monitor's band; capped at the poller's)
+//     --no-notify    don't send data-ready pulses to outage_monitor
+//
+// Real-time (see src/common/rt_sched.hpp):
+//   * The poller thread runs SCHED_FIFO 19, created with
+//     PTHREAD_EXPLICIT_SCHED, and sleeps to absolute CLOCK_MONOTONIC
+//     deadlines. Short socket timeouts (kPollTimeoutMs) keep a slow dish
+//     from holding the thread; a blocked socket uses no CPU.
+//   * After each fresh live sample it sends a kPulseDishSampleReady pulse
+//     (MsgSendPulse, non-blocking) to outage_monitor, found once with
+//     name_open("starpulse_monitor"). If the monitor isn't running the
+//     poller just retries the lookup every 5 s; nothing fails.
+//   * The dispatch (main) thread stays at the default priority. The
+//     dispatch channel is created by dispatch_create() WITHOUT
+//     _NTO_CHF_FIXED_PRIORITY, so QNX runs each io_read at the priority of
+//     the client that sent it (18 for outage_monitor) — client-driven
+//     priority inheritance.
+//   * g_json_mutex (poller <-> io_read) is a PTHREAD_PRIO_INHERIT mutex.
 
 #include <cerrno>
 #include <cstddef>
@@ -42,6 +64,7 @@
 #include <sys/neutrino.h>
 
 #include "ipc_protocol.hpp"
+#include "rt_sched.hpp"
 #include "starlink_grpc.hpp"
 
 namespace {
@@ -53,6 +76,9 @@ struct Config {
     std::uint16_t port = 9200;
     long interval_ms = 500;
     bool once = false;
+    int prio = starpulse::rt::kPrioStarlinkPoller;
+    int pulse_prio = starpulse::rt::kPrioMonitorLoop;
+    bool notify = true;
     std::string target() const { return host + ":" + std::to_string(port); }
 };
 
@@ -61,6 +87,7 @@ constexpr int kPollTimeoutMs = 2000;
 Config g_cfg;
 
 // Latest JSON document. Written by the poller thread, copied by io_read.
+// Re-initialised in main() as an explicit PTHREAD_PRIO_INHERIT mutex.
 pthread_mutex_t g_json_mutex = PTHREAD_MUTEX_INITIALIZER;
 std::string g_json;
 
@@ -95,8 +122,65 @@ void timespec_add_ms(timespec& ts, long ms) {
     }
 }
 
+std::uint64_t mono_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+// Data-ready notification to outage_monitor. Only the poller thread uses it.
+struct MonitorLink {
+    int coid = -1;
+    std::uint64_t next_try_ns = 0;
+    bool told_missing = false;
+    std::uint64_t sent = 0;
+};
+
+void notify_monitor(MonitorLink& m, int pulse_prio) {
+    const std::uint64_t now = mono_ns();
+    if (m.coid == -1) {
+        if (now < m.next_try_ns) return;
+        m.coid = name_open(starpulse::ipc::kMonitorName, 0);
+        if (m.coid == -1) {
+            m.next_try_ns = now + 5000000000ULL;
+            if (!m.told_missing) {
+                std::fprintf(stderr,
+                             "starlink_rm: outage_monitor not registered as \"%s\" yet (%s); "
+                             "data-ready pulses start when it is (retry every 5 s)\n",
+                             starpulse::ipc::kMonitorName, std::strerror(errno));
+                m.told_missing = true;
+            }
+            return;
+        }
+        std::fprintf(stderr,
+                     "starlink_rm: name_open(\"%s\") ok (coid %d): sending data-ready pulses "
+                     "at priority %d\n",
+                     starpulse::ipc::kMonitorName, m.coid, pulse_prio);
+        m.told_missing = false;
+    }
+    // Value = low 32 bits of ClockCycles() so the monitor can time the hand-off.
+    const std::uint32_t stamp = static_cast<std::uint32_t>(ClockCycles());
+    if (MsgSendPulse(m.coid, pulse_prio, starpulse::ipc::kPulseDishSampleReady,
+                     static_cast<int>(stamp)) == -1) {
+        std::fprintf(stderr, "starlink_rm: data-ready pulse failed (%s); monitor gone? reopening\n",
+                     std::strerror(errno));
+        name_close(m.coid);
+        m.coid = -1;
+        m.next_try_ns = now + 1000000000ULL;
+        return;
+    }
+    ++m.sent;
+}
+
 void* poller_main(void*) {
     const std::string target = g_cfg.target();
+    const starpulse::rt::SchedInfo me = starpulse::rt::self_sched();
+    std::fprintf(stderr, "starlink_rm: poller thread %s\n", starpulse::rt::describe(me).c_str());
+    // A pulse may not outrank its sender: cap at the poller's own priority.
+    int pulse_prio = g_cfg.pulse_prio;
+    if (me.ok() && me.priority < pulse_prio) pulse_prio = me.priority;
+    MonitorLink monitor;
     bool was_live = false;
     bool first = true;
     std::string last_err;
@@ -108,6 +192,7 @@ void* poller_main(void*) {
         std::string err;
         if (sl::poll_dish_status(g_cfg.host, g_cfg.port, kPollTimeoutMs, t, err)) {
             publish_json(sl::telemetry_to_json(t, target));
+            if (g_cfg.notify) notify_monitor(monitor, pulse_prio);
             if (!was_live || first) {
                 std::fprintf(stderr, "starlink_rm: LIVE dish %s (%s, sw %s) at %s, poll %llu us\n",
                              t.device_id.c_str(), t.hardware_version.c_str(),
@@ -144,10 +229,14 @@ void* poller_main(void*) {
 void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s [--host <ip>] [--port <port>] [--interval-ms <ms>] [--once]\n"
+                 "          [--prio <n>] [--pulse-prio <n>] [--no-notify]\n"
                  "  --host         Starlink dish address (default 127.0.0.1)\n"
                  "  --port         dish gRPC port (default 9200)\n"
                  "  --interval-ms  poll period in ms (default 500)\n"
-                 "  --once         poll once, print JSON, exit 0 if live else 1\n",
+                 "  --once         poll once, print JSON, exit 0 if live else 1\n"
+                 "  --prio         poller SCHED_FIFO priority (default 19, 0 = default sched)\n"
+                 "  --pulse-prio   data-ready pulse priority (default 18, capped at --prio)\n"
+                 "  --no-notify    don't pulse outage_monitor after each sample\n",
                  argv0);
 }
 
@@ -183,6 +272,19 @@ bool parse_args(int argc, char** argv, Config& cfg) {
                 return false;
             }
             cfg.interval_ms = ms;
+        } else if (a == "--prio" || a == "--pulse-prio") {
+            const char* v = need_value(a.c_str());
+            if (v == nullptr) return false;
+            char* end = nullptr;
+            const long p = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || p < 0 || p > 255 || (a == "--pulse-prio" && p == 0)) {
+                std::fprintf(stderr, "%s: %s must be %s..255\n", argv[0], a.c_str(),
+                             a == "--prio" ? "0" : "1");
+                return false;
+            }
+            (a == "--prio" ? cfg.prio : cfg.pulse_prio) = static_cast<int>(p);
+        } else if (a == "--no-notify") {
+            cfg.notify = false;
         } else if (a == "--once") {
             cfg.once = true;
         } else if (a == "-h" || a == "--help") {
@@ -269,8 +371,11 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
+    starpulse::rt::init_pi_mutex(&g_json_mutex);
     publish_json(sl::disconnected_json(g_cfg.target()));
 
+    // dispatch_create() makes a channel without _NTO_CHF_FIXED_PRIORITY, so
+    // the dispatch thread inherits each client's priority per message.
     dispatch_t* dpp = dispatch_create();
     if (dpp == nullptr) {
         std::fprintf(stderr, "%s: dispatch_create() failed\n", argv[0]);
@@ -307,15 +412,18 @@ int main(int argc, char** argv) {
     }
 
     pthread_t poller{};
-    const int prc = pthread_create(&poller, nullptr, poller_main, nullptr);
+    const int prc = starpulse::rt::create_thread(&poller, "sl_poller", poller_main, nullptr,
+                                                 SCHED_FIFO, g_cfg.prio, false, "starlink_rm");
     if (prc != EOK) {
         std::fprintf(stderr, "%s: pthread_create(poller) failed: %s\n", argv[0],
                      std::strerror(prc));
         return EXIT_FAILURE;
     }
 
-    std::printf("starlink_rm: mounted /dev/starlink, polling %s every %ld ms\n",
-                g_cfg.target().c_str(), g_cfg.interval_ms);
+    std::printf("starlink_rm: mounted /dev/starlink, polling %s every %ld ms "
+                "(dispatch thread %s, priority inherited from each reader)\n",
+                g_cfg.target().c_str(), g_cfg.interval_ms,
+                starpulse::rt::describe(starpulse::rt::self_sched()).c_str());
     std::fflush(stdout);
 
     for (;;) {

@@ -21,7 +21,7 @@
 //
 // Usage:
 //   vehicle_rm [--port <udp>] [--stale-ms <ms>] [--once [--timeout-ms <ms>]]
-//              [--mirror <file> [--mirror-ms <ms>]]
+//              [--mirror <file> [--mirror-ms <ms>]] [--prio <n>]
 //     --port        UDP listen port (default 9201)
 //     --stale-ms    age after which the feed is reported stale (default 5000)
 //     --once        wait for one valid Pixel frame, print /dev/vehicle JSON,
@@ -30,6 +30,20 @@
 //     --mirror      also write the current /dev/vehicle JSON to <file>
 //                   (atomic rename) every --mirror-ms (default 250); handy
 //                   for host-side testing and for tailing from a shell
+//     --prio        SCHED_FIFO priority of the UDP ingest thread (default 20,
+//                   0 = default scheduling)
+//
+// Real-time (see src/common/rt_sched.hpp):
+//   * The UDP ingest thread is the highest StarPulse band, SCHED_FIFO 20
+//     (PTHREAD_EXPLICIT_SCHED at creation), so each Pixel datagram is
+//     stamped with ClockCycles() / CLOCK_MONOTONIC as soon as recvfrom()
+//     returns, not after other threads get the CPU. At 10 Hz it is idle
+//     (blocked in poll) almost all of the time.
+//   * The --mirror writer stays at the default priority (background band).
+//   * The dispatch (main) thread serving /dev/vehicle stays at the default
+//     priority; its channel has no _NTO_CHF_FIXED_PRIORITY, so each read()
+//     runs at the reader's priority (client-driven priority inheritance).
+//   * g_mutex (ingest <-> io_read <-> mirror) is a PTHREAD_PRIO_INHERIT mutex.
 
 #include <cerrno>
 #include <cstddef>
@@ -59,6 +73,7 @@
 
 #include "ipc_protocol.hpp"
 #include "mini_json.hpp"
+#include "rt_sched.hpp"
 
 namespace {
 
@@ -71,6 +86,7 @@ struct Config {
     long timeout_ms = 10000;
     std::string mirror_path;
     long mirror_ms = 250;
+    int prio = starpulse::rt::kPrioVehicleIngest;
 };
 
 Config g_cfg;
@@ -122,6 +138,7 @@ struct State {
     std::deque<std::pair<std::uint64_t, double>> g_window;    // last 1 s of accel_g
 };
 
+// Re-initialised in main() as an explicit PTHREAD_PRIO_INHERIT mutex.
 pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 State g_state;
 
@@ -359,6 +376,8 @@ bool receive_one(int fd, int timeout_ms) {
 int g_udp_fd = -1;
 
 void* udp_main(void*) {
+    std::fprintf(stderr, "vehicle_rm: UDP ingest thread %s\n",
+                 starpulse::rt::describe(starpulse::rt::self_sched()).c_str());
     for (;;) {
         receive_one(g_udp_fd, -1);
     }
@@ -391,12 +410,13 @@ void* mirror_main(void*) {
 void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s [--port <udp>] [--stale-ms <ms>] [--once [--timeout-ms <ms>]]\n"
-                 "          [--mirror <file> [--mirror-ms <ms>]]\n"
+                 "          [--mirror <file> [--mirror-ms <ms>]] [--prio <n>]\n"
                  "  --port        UDP port for Pixel 10 frames (default 9201)\n"
                  "  --stale-ms    report stale after this many ms without a frame (default 5000)\n"
                  "  --once        wait for one frame, print JSON, exit 0 if received else 1\n"
                  "  --timeout-ms  --once wait time (default 10000)\n"
-                 "  --mirror      also write the /dev/vehicle JSON to <file> every --mirror-ms\n",
+                 "  --mirror      also write the /dev/vehicle JSON to <file> every --mirror-ms\n"
+                 "  --prio        UDP ingest SCHED_FIFO priority (default 20, 0 = default sched)\n",
                  argv0);
 }
 
@@ -451,6 +471,13 @@ bool parse_args(int argc, char** argv, Config& cfg) {
                 return false;
             }
             cfg.mirror_ms = x;
+        } else if (a == "--prio") {
+            const char* v = need_value("--prio");
+            if (v == nullptr || !parse_long(v, 0, 255, x)) {
+                std::fprintf(stderr, "%s: --prio must be 0..255\n", argv[0]);
+                return false;
+            }
+            cfg.prio = static_cast<int>(x);
         } else if (a == "--once") {
             cfg.once = true;
         } else if (a == "-h" || a == "--help") {
@@ -520,6 +547,7 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
+    starpulse::rt::init_pi_mutex(&g_mutex);
     g_udp_fd = open_udp(g_cfg.port);
     if (g_udp_fd < 0) {
         return EXIT_FAILURE;
@@ -543,14 +571,17 @@ int main(int argc, char** argv) {
     }
 
     pthread_t udp{};
-    int prc = pthread_create(&udp, nullptr, udp_main, nullptr);
+    int prc = starpulse::rt::create_thread(&udp, "veh_udp_ingest", udp_main, nullptr, SCHED_FIFO,
+                                           g_cfg.prio, false, "vehicle_rm");
     if (prc != EOK) {
         std::fprintf(stderr, "%s: pthread_create(udp) failed: %s\n", argv[0], std::strerror(prc));
         return EXIT_FAILURE;
     }
     if (!g_cfg.mirror_path.empty()) {
         pthread_t mirror{};
-        prc = pthread_create(&mirror, nullptr, mirror_main, nullptr);
+        // Background band: default scheduling, created by the default-priority main thread.
+        prc = starpulse::rt::create_thread(&mirror, "veh_mirror", mirror_main, nullptr, SCHED_OTHER,
+                                           0, false, "vehicle_rm");
         if (prc != EOK) {
             std::fprintf(stderr, "%s: pthread_create(mirror) failed: %s\n", argv[0],
                          std::strerror(prc));
@@ -558,6 +589,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    // No _NTO_CHF_FIXED_PRIORITY: the dispatch thread inherits each reader's priority.
     dispatch_t* dpp = dispatch_create();
     resmgr_attr_t rattr{};
     rattr.nparts_max = 1;
@@ -588,8 +620,10 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    std::printf("vehicle_rm: mounted /dev/vehicle, listening for Pixel 10 UDP on 0.0.0.0:%u\n",
-                static_cast<unsigned>(g_cfg.port));
+    std::printf("vehicle_rm: mounted /dev/vehicle, listening for Pixel 10 UDP on 0.0.0.0:%u "
+                "(dispatch thread %s, priority inherited from each reader)\n",
+                static_cast<unsigned>(g_cfg.port),
+                starpulse::rt::describe(starpulse::rt::self_sched()).c_str());
     std::fflush(stdout);
 
     for (;;) {
