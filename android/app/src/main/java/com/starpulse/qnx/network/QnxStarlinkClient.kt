@@ -96,8 +96,12 @@ class QnxStarlinkClient(private val scope: CoroutineScope) {
         epoch.incrementAndGet()
         pollJob?.cancel()
         pollJob = null
-        runCatching { pollConnection?.disconnect() }
+        // disconnect() can block until the in-flight socket tears down; do it off the UI thread.
+        val conn = pollConnection
         pollConnection = null
+        if (conn != null) {
+            scope.launch(Dispatchers.IO) { runCatching { conn.disconnect() } }
+        }
     }
 
     private fun publish(myEpoch: Int, value: StarlinkSnapshot) {

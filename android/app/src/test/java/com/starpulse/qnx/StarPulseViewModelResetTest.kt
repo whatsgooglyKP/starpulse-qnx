@@ -12,8 +12,10 @@ import com.starpulse.qnx.report.SessionSample
 import com.starpulse.qnx.route.RoutePoint
 import com.starpulse.qnx.route.RouteTrail
 import com.starpulse.qnx.sensors.VehicleSnapshot
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -73,6 +75,12 @@ class StarPulseViewModelResetTest {
         return id
     }
 
+    private fun StarPulseViewModel.resetAndAwait(): Boolean {
+        val ok = resetForNewDrive()
+        if (ok) runBlocking { awaitResetWorkForTest() }
+        return ok
+    }
+
     @Before
     fun setUp() {
         val app = app()
@@ -111,7 +119,7 @@ class StarPulseViewModelResetTest {
         assertEquals("192.168.1.50", vm.discoveredHost.value)
         assertTrue(vm.route.value.points.isNotEmpty())
 
-        assertTrue(vm.resetForNewDrive())
+        assertTrue(vm.resetAndAwait())
 
         assertEquals("", vm.settings.value.qnxHost)
         assertFalse(vm.settings.value.hasUsableHost)
@@ -161,7 +169,7 @@ class StarPulseViewModelResetTest {
         assertTrue(openFile.exists())
         assertFalse(openFile.readText().contains("\"t\":\"stop\""))
 
-        assertTrue(vm.resetForNewDrive())
+        assertTrue(vm.resetAndAwait())
 
         assertTrue(openFile.exists())
         assertTrue(File(dir, "$finishedId.jsonl").exists())
@@ -241,7 +249,7 @@ class StarPulseViewModelResetTest {
         )
         val staleEpoch = vm.starlinkClient.epochForTest()
 
-        assertTrue(vm.resetForNewDrive())
+        assertTrue(vm.resetAndAwait())
 
         val sl = vm.starlinkClient.snapshot.value
         assertFalse(sl.connected)
@@ -296,5 +304,36 @@ class StarPulseViewModelResetTest {
         assertFalse(vm.vehicleStreamer.snapshot.value.hasFix)
         assertNull(vm.vehicleStreamer.snapshot.value.latitude)
         assertNull(vm.vehicleStreamer.snapshot.value.speedMps)
+    }
+
+    @Test
+    fun resetDoesNotScanSessionFilesOnTheCallingThread() {
+        val app = app()
+        val dir = sessionsDir(app)
+        val finishedId = writeFinishedSession(dir, t0, n = 40)
+        val openStart = t0 + 120_000L
+        val openLog = SessionLog(dir)
+        val openId = openLog.begin(openStart)
+        repeat(30) { openLog.appendSample(sample(openStart, it)) }
+        openLog.flush()
+
+        val vm = StarPulseViewModel(app)
+        val caller = Thread.currentThread()
+        assertTrue(vm.resetForNewDrive())
+        // The UI clear must have already happened; session I/O is on a background job.
+        assertNull(vm.session.value)
+        assertEquals("", vm.settings.value.qnxHost)
+        assertTrue(vm.route.value.points.isEmpty())
+
+        runBlocking { vm.awaitResetWorkForTest() }
+
+        val ioThread = vm.resetWorkThreadForTest
+        assertNotNull(ioThread)
+        assertNotEquals("session finalize/list must not run on the caller/main thread", caller, ioThread)
+
+        val loaded = SessionLog(dir).load(openId)!!
+        assertNotNull(loaded.info.stopMs)
+        assertTrue(loaded.info.recovered)
+        assertTrue(SessionLog(dir).list().any { it.id == finishedId })
     }
 }

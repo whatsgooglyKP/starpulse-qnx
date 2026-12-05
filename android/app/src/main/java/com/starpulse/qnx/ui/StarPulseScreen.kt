@@ -35,7 +35,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Snackbar
@@ -57,6 +59,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -122,6 +127,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
     val signalDrops by vm.signalDrops.collectAsStateWithLifecycle()
     val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
     val discoveryNote by vm.discoveryNote.collectAsStateWithLifecycle()
+    val findingBridge by vm.findingBridge.collectAsStateWithLifecycle()
     val liveResetGeneration by vm.liveResetGeneration.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val hasReportData = sessionHasData || route.points.isNotEmpty() || incidents.isNotEmpty()
@@ -195,6 +201,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 onSave = vm::saveSettings,
                 onToggle = onToggle,
                 discoveryNote = discoveryNote,
+                findingLaptop = findingBridge,
                 onFindLaptop = vm::findBridgeNow,
                 resetGeneration = liveResetGeneration,
             )
@@ -382,6 +389,7 @@ private fun SettingsBar(
     onSave: (String, String) -> Unit,
     onToggle: () -> Unit,
     discoveryNote: String? = null,
+    findingLaptop: Boolean = false,
     onFindLaptop: () -> Unit = {},
     resetGeneration: Int = 0,
 ) {
@@ -460,9 +468,14 @@ private fun SettingsBar(
         discoveryNote?.let {
             Text(it, color = HudColors.TextMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
-        TextButton(onClick = { dismissKeyboard(); onFindLaptop() }, modifier = Modifier.padding(top = 2.dp)) {
-            Text("Find laptop on this Wi-Fi", color = HudColors.Cyan, fontWeight = FontWeight.SemiBold)
-        }
+        Spacer(Modifier.height(8.dp))
+        StandoutActionButton(
+            label = if (findingLaptop) "Searching this Wi-Fi…" else "Find laptop on this Wi-Fi",
+            onClick = { dismissKeyboard(); onFindLaptop() },
+            enabled = !findingLaptop,
+            loading = findingLaptop,
+            icon = FindLaptopIcon,
+        )
         permissionMessage?.let {
             Text(it, color = HudColors.Amber, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
@@ -848,27 +861,11 @@ private fun SignalDropRow(d: SignalDrop, place: String) {
 @Composable
 private fun ResetForNewDriveButton(enabled: Boolean, onClick: () -> Unit) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        Button(
+        StandoutActionButton(
+            label = "Reset for New Drive",
             onClick = onClick,
             enabled = enabled,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Color.White,
-                contentColor = Color.Black,
-                disabledContainerColor = Color(0xFF9E9E9E),
-                disabledContentColor = Color(0xFF424242),
-            ),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
-        ) {
-            Text(
-                "Reset for New Drive",
-                color = if (enabled) Color.Black else Color(0xFF424242),
-                fontWeight = FontWeight.Bold,
-                fontSize = 18.sp,
-            )
-        }
+        )
         if (!enabled) {
             Text(
                 "Stop Live Streaming to reset for a new drive.",
@@ -879,6 +876,92 @@ private fun ResetForNewDriveButton(enabled: Boolean, onClick: () -> Unit) {
         }
     }
 }
+
+/**
+ * Full-width white-on-black action used for Find laptop and Reset for New Drive
+ * so both stand out on the black HUD. Palette: white #FFFFFF, black #000000.
+ */
+@Composable
+private fun StandoutActionButton(
+    label: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    icon: ImageVector? = null,
+    modifier: Modifier = Modifier,
+) {
+    val content = if (enabled) Color.Black else Color(0xFF424242)
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Color.White,
+            contentColor = Color.Black,
+            disabledContainerColor = Color(0xFF9E9E9E),
+            disabledContentColor = Color(0xFF424242),
+        ),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .height(64.dp),
+    ) {
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(22.dp),
+                color = content,
+                strokeWidth = 2.dp,
+            )
+            Spacer(Modifier.width(10.dp))
+        } else if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = content,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+        }
+        Text(
+            label,
+            color = content,
+            fontWeight = FontWeight.Bold,
+            fontSize = 18.sp,
+        )
+    }
+}
+
+/** Inline search icon (no material-icons dependency). */
+private val FindLaptopIcon: ImageVector = ImageVector.Builder(
+    name = "FindLaptop",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+).apply {
+    path(fill = SolidColor(Color.Black)) {
+        // Material-style search: circle + handle
+        moveTo(15.5f, 14f)
+        horizontalLineToRelative(-0.79f)
+        lineToRelative(-0.28f, -0.27f)
+        curveTo(15.41f, 12.59f, 16f, 11.11f, 16f, 9.5f)
+        curveTo(16f, 5.91f, 13.09f, 3f, 9.5f, 3f)
+        reflectiveCurveTo(3f, 5.91f, 3f, 9.5f)
+        reflectiveCurveTo(5.91f, 16f, 9.5f, 16f)
+        curveToRelative(1.61f, 0f, 3.09f, -0.59f, 4.23f, -1.57f)
+        lineToRelative(0.27f, 0.28f)
+        verticalLineToRelative(0.79f)
+        lineToRelative(5f, 4.99f)
+        lineTo(20.49f, 19f)
+        lineToRelative(-4.99f, -5f)
+        close()
+        moveTo(9.5f, 14f)
+        curveTo(7.01f, 14f, 5f, 11.99f, 5f, 9.5f)
+        reflectiveCurveTo(7.01f, 5f, 9.5f, 5f)
+        reflectiveCurveTo(14f, 7.01f, 14f, 9.5f)
+        reflectiveCurveTo(11.99f, 14f, 9.5f, 14f)
+        close()
+    }
+}.build()
 
 @Composable
 private fun DriveReportCard(

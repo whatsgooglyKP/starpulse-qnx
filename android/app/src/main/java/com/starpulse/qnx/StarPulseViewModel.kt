@@ -129,12 +129,21 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
     private val _discoveryNote = MutableStateFlow<String?>(null)
     val discoveryNote: StateFlow<String?> = _discoveryNote.asStateFlow()
 
+    private val _findingBridge = MutableStateFlow(false)
+    /** True while a manual "Find laptop" probe is in flight. */
+    val findingBridge: StateFlow<Boolean> = _findingBridge.asStateFlow()
+
     private val roadNamer by lazy { NominatimRoadNamer(File(app.filesDir, "geocode_cache.json")) }
     private val tileCacheDir by lazy { File(app.cacheDir, "osm_tiles") }
 
     private var recordJob: Job? = null
     private var dropsJob: Job? = null
     private var discoveryJob: Job? = null
+    private var resetWork: Job? = null
+
+    /** Thread that ran the last reset's session I/O; test hook only. */
+    @Volatile
+    internal var resetWorkThreadForTest: Thread? = null
 
     /** Bumps when [resetForNewDrive] runs so the host field follows the cleared IP. */
     private val _liveResetGeneration = MutableStateFlow(0)
@@ -197,20 +206,16 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         if (_streaming.value) return false
         // Bump first so in-flight session restore / a late poll cannot undo the clear.
         _liveResetGeneration.update { it + 1 }
-        runCatching {
-            if (sessionLog.activeId != null) {
-                sessionLog.end(System.currentTimeMillis())
-            } else {
-                sessionLog.recoverUnfinished()
-            }
-        }
-        val list = runCatching { sessionLog.list() }.getOrDefault(emptyList())
-        _savedSessions.value = list
-        // Keep the saved-session list, but deselect so the HUD looks like a fresh ride.
+        val gen = _liveResetGeneration.value
+        // Instant UI clear on this thread. Session-file scans (recoverUnfinished / list)
+        // and fsync stay off the main thread so a long drive log cannot ANR the HUD.
+        // Keep the saved-session list as-is until the IO refresh; deselect so the HUD
+        // looks like a fresh ride. Saved session files and reports are never deleted.
         _session.value = null
         settingsStore.update("", settings.value.cloudApiKey)
         _discoveredHost.value = null
         _discoveryNote.value = null
+        _findingBridge.value = false
         clearRoute()
         sessionRecorder.clear()
         engine.clearLiveIncidents()
@@ -218,7 +223,27 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         starlinkClient.clearLiveReadings()
         _signalDrops.value = emptyList()
         _reportState.value = ReportUiState.Idle
+        resetWork?.cancel()
+        resetWork = viewModelScope.launch(Dispatchers.IO) {
+            resetWorkThreadForTest = Thread.currentThread()
+            runCatching {
+                if (sessionLog.activeId != null) {
+                    sessionLog.end(System.currentTimeMillis())
+                } else {
+                    sessionLog.recoverUnfinished()
+                }
+            }
+            val list = runCatching { sessionLog.list() }.getOrDefault(emptyList())
+            if (_liveResetGeneration.value == gen) {
+                _savedSessions.value = list
+            }
+        }
         return true
+    }
+
+    /** Test hook: wait until the background session finalize / list from [resetForNewDrive] finishes. */
+    internal suspend fun awaitResetWorkForTest() {
+        resetWork?.join()
     }
 
     /** Test hook: seed a saved host, a discovered host and a trail without starting sensors. */
@@ -317,15 +342,21 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
 
     /** "Find laptop" button: one broadcast probe right now. */
     fun findBridgeNow() {
+        if (_findingBridge.value) return
+        _findingBridge.value = true
         _discoveryNote.value = "Searching this Wi-Fi for the laptop relay…"
         viewModelScope.launch(Dispatchers.IO) {
-            val found = BridgeDiscovery.discover(getApplication(), timeoutMs = 3_000)
-            if (found != null) {
-                applyDiscovered(found.host)
-                _discoveryNote.value = "Found the laptop relay at ${found.host} on this Wi-Fi."
-            } else {
-                _discoveryNote.value = "No laptop relay answered. Start it with StartStarPulse.bat and keep the phone " +
-                    "on the same Wi-Fi as the laptop. You can still type the IP."
+            try {
+                val found = BridgeDiscovery.discover(getApplication(), timeoutMs = 3_000)
+                if (found != null) {
+                    applyDiscovered(found.host)
+                    _discoveryNote.value = "Found the laptop relay at ${found.host} on this Wi-Fi."
+                } else {
+                    _discoveryNote.value = "No laptop relay answered. Start it with StartStarPulse.bat and keep the phone " +
+                        "on the same Wi-Fi as the laptop. You can still type the IP."
+                }
+            } finally {
+                _findingBridge.value = false
             }
         }
     }
