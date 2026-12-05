@@ -7,6 +7,8 @@ Pixel 10 is) and the VirtualBox host-only network (where the QNX VM is,
 
   UDP 0.0.0.0:9201  ->  <qnx-ip>:9201   Pixel 10 GPS/IMU frames -> vehicle_rm (/dev/vehicle)
   TCP 0.0.0.0:9202  ->  <qnx-ip>:9202   Pixel 10 / browser HTTP  -> outage_monitor bridge
+  UDP 0.0.0.0:9203  (local)             auto-discovery: answers the app's "STARPULSE_DISCOVER"
+                                        broadcast so the phone finds this laptop without an IP
 
 Bytes are forwarded unchanged; the relay never creates or edits telemetry.
 
@@ -24,10 +26,13 @@ written while idle. Disable with --no-capture.
 
     python scripts\\laptop_relay.py --qnx-ip 192.168.56.101
 
-In the Pixel app, set the QNX host to the laptop's Wi-Fi IPv4 address (ipconfig).
-Allow the ports once from an Administrator cmd:
+The Pixel app finds this relay by itself (leave its QNX host field blank). To type
+it instead, use the Starlink Wi-Fi address printed at startup (--print-wifi-ip).
+scripts\\windows\\StartStarPulse.bat adds the firewall rules; by hand, from an
+Administrator cmd:
     netsh advfirewall firewall add rule name="StarPulse vehicle UDP 9201" dir=in action=allow protocol=UDP localport=9201
     netsh advfirewall firewall add rule name="StarPulse bridge HTTP 9202" dir=in action=allow protocol=TCP localport=9202
+    netsh advfirewall firewall add rule name="StarPulse discovery UDP 9203" dir=in action=allow protocol=UDP localport=9203
 """
 
 import argparse
@@ -43,7 +48,7 @@ DASHBOARD_PATH = os.path.join(REPO_ROOT, "dashboard", "index.html")
 CAPTURE_DIR = os.path.join(REPO_ROOT, "captures")
 
 stats_lock = threading.Lock()
-stats = {"udp_rx": 0, "udp_fwd": 0, "udp_bytes": 0, "udp_last_src": None,
+stats = {"discovery_replies": 0, "udp_rx": 0, "udp_fwd": 0, "udp_bytes": 0, "udp_last_src": None,
          "tcp_conns": 0, "tcp_fail": 0, "tcp_dashboard": 0, "tcp_bytes_up": 0, "tcp_bytes_down": 0}
 
 
@@ -283,6 +288,88 @@ def tcp_relay(listen_host, listen_port, qnx_ip, qnx_port):
         threading.Thread(target=handle_tcp, args=(client, qnx_ip, qnx_port), daemon=True).start()
 
 
+DISCOVERY_PROBE = b"STARPULSE_DISCOVER"
+DISCOVERY_SERVICE = "starpulse_laptop_relay"
+DISH_IP = "192.168.100.1"
+
+
+def local_ip_toward(dest_ip, port=9):
+    """Local IPv4 the OS would use to reach dest_ip (no packet is sent: UDP connect only).
+
+    For the phone's address this is the laptop's Starlink Wi-Fi IP, never a VirtualBox /
+    Hyper-V adapter, because the route to the phone goes out the Wi-Fi interface.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((dest_ip, port))
+        ip = s.getsockname()[0]
+        return None if ip.startswith("0.") else ip
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def discovery_reply(src_ip, http_port, udp_port):
+    """JSON reply for one discovery probe from src_ip (the phone)."""
+    return json.dumps({
+        "service": DISCOVERY_SERVICE,
+        "ip": local_ip_toward(src_ip),
+        "http_port": http_port,
+        "udp_port": udp_port,
+        "dashboard": "/",
+    }, separators=(",", ":")).encode("utf-8")
+
+
+def handle_discovery_datagram(sock, data, src, http_port, udp_port):
+    """Replies (unicast, to the sender) only to a StarPulse probe. Returns True if it replied."""
+    if not data.startswith(DISCOVERY_PROBE):
+        return False
+    try:
+        sock.sendto(discovery_reply(src[0], http_port, udp_port), src)
+    except OSError as e:
+        print(f"[discovery] reply to {src[0]} failed: {e}", flush=True)
+        return False
+    bump("discovery_replies")
+    return True
+
+
+def open_discovery_socket(listen_host, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    except OSError:
+        pass
+    sock.bind((listen_host, port))
+    return sock
+
+
+def discovery_responder(sock, http_port, udp_port, stop_event=None):
+    """Answers the Android app's UDP broadcast probe so it can find this laptop by itself."""
+    print(f"[discovery] answering StarPulse app probes on UDP {sock.getsockname()[0]}:{sock.getsockname()[1]}", flush=True)
+    sock.settimeout(0.5)
+    seen = set()
+    while stop_event is None or not stop_event.is_set():
+        try:
+            data, src = sock.recvfrom(2048)
+        except socket.timeout:
+            continue
+        except OSError as e:  # Windows: ConnectionResetError after ICMP unreachable
+            if stop_event is not None and stop_event.is_set():
+                break
+            print(f"[discovery] recv error: {e}", flush=True)
+            continue
+        if handle_discovery_datagram(sock, data, src, http_port, udp_port) and src[0] not in seen:
+            seen.add(src[0])
+            print(f"[discovery] phone at {src[0]} found this relay (reply from {local_ip_toward(src[0])})", flush=True)
+
+
+def wifi_ip():
+    """The laptop's address on the Starlink Wi-Fi: the interface that routes to the dish."""
+    return local_ip_toward(DISH_IP)
+
+
 def lan_ips():
     ips = set()
     try:
@@ -304,7 +391,16 @@ def main():
     ap.add_argument("--no-capture", action="store_true",
                     help="do not write captures/drive_*.jsonl (real-frame drive log)")
     ap.add_argument("--stats-s", type=float, default=10.0, help="stats print period, 0 = off")
+    ap.add_argument("--discovery-port", type=int, default=9203,
+                    help="UDP port answering the app's auto-discovery probe (default 9203)")
+    ap.add_argument("--no-discovery", action="store_true", help="do not answer auto-discovery probes")
+    ap.add_argument("--print-wifi-ip", action="store_true",
+                    help="print this laptop's Starlink Wi-Fi IPv4 (route to 192.168.100.1) and exit")
     a = ap.parse_args()
+    if a.print_wifi_ip:
+        ip = wifi_ip()
+        print(ip or "")
+        return 0 if ip else 1
     qu = a.qnx_udp_port or a.udp_port
     qh = a.qnx_http_port or a.http_port
     capture.enabled = not a.no_capture
@@ -313,10 +409,22 @@ def main():
                          (tcp_relay, (a.listen, a.http_port, a.qnx_ip, qh))):
         threading.Thread(target=target, args=args, daemon=True).start()
 
+    if not a.no_discovery:
+        try:
+            dsock = open_discovery_socket(a.listen, a.discovery_port)
+            threading.Thread(target=discovery_responder, args=(dsock, a.http_port, a.udp_port), daemon=True).start()
+        except OSError as e:
+            print(f"[discovery] cannot bind UDP {a.discovery_port} ({e}); type the IP in the app instead", flush=True)
+
     time.sleep(0.3)
-    ips = lan_ips()
+    wip = wifi_ip()
+    if wip:
+        print(f"Starlink Wi-Fi IP of this laptop (the app finds it by itself; or type it): {wip}", flush=True)
+    else:
+        print("No route to the dish (192.168.100.1): join the Starlink Wi-Fi on this laptop.", flush=True)
+    ips = [ip for ip in lan_ips() if ip != wip]
     if ips:
-        print("Set the Pixel 10 app's QNX host to one of: " + ", ".join(ips), flush=True)
+        print("Other adapters (VirtualBox / Hyper-V, not for the phone): " + ", ".join(ips), flush=True)
     print(f"Mission Control dashboard: http://127.0.0.1:{a.http_port}/", flush=True)
     if capture.enabled:
         print(f"Drive capture: {CAPTURE_DIR}{os.sep}drive_<timestamp>.jsonl (created on first real frame)", flush=True)
@@ -327,7 +435,7 @@ def main():
             if a.stats_s > 0:
                 with stats_lock:
                     s = dict(stats)
-                print(f"[stats] udp rx={s['udp_rx']} fwd={s['udp_fwd']} from={s['udp_last_src']} | "
+                print(f"[stats] discovery replies={s['discovery_replies']} | udp rx={s['udp_rx']} fwd={s['udp_fwd']} from={s['udp_last_src']} | "
                       f"http conns={s['tcp_conns']} fail={s['tcp_fail']} "
                       f"up={s['tcp_bytes_up']}B down={s['tcp_bytes_down']}B | "
                       f"capture lines={capture.lines}", flush=True)
