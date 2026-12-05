@@ -281,7 +281,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = HudColors.ResetCerulean,
+                        containerColor = HudColors.Cyan,
                         contentColor = Color.White,
                     ),
                 ) { Text("Reset", fontWeight = FontWeight.Bold, color = Color.White) }
@@ -852,10 +852,10 @@ private fun ResetForNewDriveButton(enabled: Boolean, onClick: () -> Unit) {
             onClick = onClick,
             enabled = enabled,
             colors = ButtonDefaults.buttonColors(
-                containerColor = HudColors.ResetCerulean,
-                contentColor = Color.White,
-                disabledContainerColor = Color(0xFF2A2A2A),
-                disabledContentColor = Color(0xFF8A8A8A),
+                containerColor = Color.White,
+                contentColor = Color.Black,
+                disabledContainerColor = Color(0xFF9E9E9E),
+                disabledContentColor = Color(0xFF424242),
             ),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier
@@ -864,7 +864,7 @@ private fun ResetForNewDriveButton(enabled: Boolean, onClick: () -> Unit) {
         ) {
             Text(
                 "Reset for New Drive",
-                color = if (enabled) Color.White else Color(0xFF8A8A8A),
+                color = if (enabled) Color.Black else Color(0xFF424242),
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp,
             )
