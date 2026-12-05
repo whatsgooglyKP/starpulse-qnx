@@ -221,7 +221,7 @@ netsh advfirewall firewall add rule name="StarPulse discovery UDP 9203" dir=in a
 
 ### Drive Report works offline
 
-Every recording is also saved on the phone (`filesDir/sessions/session_<start>.jsonl`, appended while recording and flushed every few seconds; the last 5 drives are kept). If the app is closed or killed before **Stop**, the next launch closes that drive at its last saved reading, so **Generate Report** is ready. The button also works while recording: it stops the recording, then builds the report. Without a reachable bridge the app gives `/health` about 2.5 s, then builds the report from the phone's own log; without internet the map is drawn on a lat/lon grid marked "Map tiles unavailable offline" and places are shown as coordinates. The `POST /reports` dashboard row is sent only if the bridge answers, and never blocks the PDF.
+Every recording is also saved on the phone (`filesDir/sessions/session_<start>.jsonl`, saved about every 30 s, as each incident happens, at stop, and whenever the app leaves the screen; the last 5 drives are kept). If the app is closed or killed before **Stop**, the next launch closes that drive at its last saved reading, so **Generate Report** is ready. The button also works while recording: it stops the recording, then builds the report. Without a reachable bridge the app gives `/health` about 2.5 s, then builds the report from the phone's own log; without internet the map is drawn on a lat/lon grid marked "Map tiles unavailable offline" and places are shown as coordinates. The `POST /reports` dashboard row is sent only if the bridge answers, and never blocks the PDF.
 
 ### Mission Control dashboard (`dashboard/index.html`)
 

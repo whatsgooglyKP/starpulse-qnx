@@ -30,7 +30,9 @@ data class PersistedSession(
  * Append-only JSONL log of each recording session in app-private storage
  * (`filesDir/sessions/session_<startMs>.jsonl`), so a drive survives losing the
  * network, the bridge, or the app process. Records are buffered and flushed to
- * disk at most every [flushIntervalMs] (and on [end] / [flush]).
+ * disk about every [flushIntervalMs] (30 s by default), on [end], and on [flush]
+ * (when the app leaves the screen). Each incident is written and fsynced as it
+ * arrives so a mid-drive crash still keeps the incident log.
  *
  * Line types: `start`, `s` (sample), `p` (GPS point), `i` (incident), `stop`.
  * Only real recorded values are written; nothing is synthesized on restore.
@@ -69,10 +71,14 @@ class SessionLog(
 
     fun appendPoint(p: RoutePoint) = append(pointJson(p), p.timestampMs)
 
-    fun appendIncident(i: OutageIncident) =
-        append(JSONObject().put("t", "i").put("v", i.toJson()), i.timestampUtcMs)
+    /** Writes one incident and fsyncs immediately (incidents are rare; they must survive a crash). */
+    fun appendIncident(i: OutageIncident) = synchronized(lock) {
+        if (currentId == null) return@synchronized
+        writeLocked(JSONObject().put("t", "i").put("v", i.toJson()))
+        flushLocked(i.timestampUtcMs)
+    }
 
-    /** Buffers one record; [flushIfDue] (called every ~2 s while recording) puts it on disk. */
+    /** Buffers one record; [flushIfDue] (checked every ~2 s while recording) writes it to disk about every 30 s. */
     @Suppress("UNUSED_PARAMETER")
     private fun append(o: JSONObject, nowMs: Long) = synchronized(lock) {
         if (currentId == null) return@synchronized
@@ -141,9 +147,7 @@ class SessionLog(
             val scan = scan(f) ?: continue
             if (scan.stopMs != null) continue
             val stop = scan.lastMs
-            runCatching {
-                f.appendText(JSONObject().put("t", "stop").put("stop_ms", stop).put("recovered", true).toString() + "\n")
-            }
+            runCatching { appendRecoveredStop(f, stop) }
             out += SessionInfo(f.nameWithoutExtension, scan.startMs, stop, recovered = true)
         }
         out
@@ -191,6 +195,22 @@ class SessionLog(
         )
     }
 
+    /**
+     * Writes a recovered stop record on its own line. If a crash left a truncated last line
+     * with no trailing newline, start a new line first so the stop marker stays parseable.
+     */
+    private fun appendRecoveredStop(f: File, stopMs: Long) {
+        val rec = JSONObject().put("t", "stop").put("stop_ms", stopMs).put("recovered", true).toString() + "\n"
+        java.io.RandomAccessFile(f, "rw").use { raf ->
+            if (raf.length() > 0L) {
+                raf.seek(raf.length() - 1)
+                if (raf.readByte() != '\n'.code.toByte()) raf.writeByte('\n'.code)
+            }
+            raf.seek(raf.length())
+            raf.write(rec.toByteArray(Charsets.UTF_8))
+        }
+    }
+
     private data class Scan(val startMs: Long, val stopMs: Long?, val lastMs: Long, val recovered: Boolean)
 
     private fun scan(f: File): Scan? {
@@ -219,7 +239,7 @@ class SessionLog(
 
     companion object {
         const val KEEP_SESSIONS = 5
-        const val FLUSH_INTERVAL_MS = 3_000L
+        const val FLUSH_INTERVAL_MS = 30_000L
 
         private fun JSONObject.putOpt2(k: String, v: Any?): JSONObject = put(k, v ?: JSONObject.NULL)
         private fun JSONObject.optDoubleOrNull(k: String): Double? = if (isNull(k) || !has(k)) null else getDouble(k)

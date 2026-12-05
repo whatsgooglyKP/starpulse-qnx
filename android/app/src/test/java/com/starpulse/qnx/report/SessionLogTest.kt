@@ -77,7 +77,7 @@ class SessionLogTest {
         val log = SessionLog(tmp.root)
         val id = log.begin(t0)
         repeat(30) { log.appendSample(sample(it)) }
-        log.flushIfDue(t0 + 10_000)
+        log.flushIfDue(t0 + 30_500)
         // Process death: no end(), a fresh instance on the next app start.
         val restarted = SessionLog(tmp.root)
         val recovered = restarted.recoverUnfinished()
@@ -95,13 +95,62 @@ class SessionLogTest {
 
     @Test
     fun recordsReachDiskOnlyAfterFlushInterval() {
-        val log = SessionLog(tmp.root, flushIntervalMs = 3_000)
+        val log = SessionLog(tmp.root, flushIntervalMs = 30_000)
         val id = log.begin(t0)
         log.appendSample(sample(1))
-        log.flushIfDue(t0 + 1_000) // too soon
+        log.flushIfDue(t0 + 3_500) // too soon (interval is 30 s)
         assertEquals(0, SessionLog(tmp.root).load(id)!!.samples.size)
-        log.flushIfDue(t0 + 3_500)
+        log.flushIfDue(t0 + 30_500)
         assertEquals(1, SessionLog(tmp.root).load(id)!!.samples.size)
+    }
+
+    @Test
+    fun appKilledMidSession_recoversAllIncidentsAndFinalizes() {
+        val log = SessionLog(tmp.root)
+        val id = log.begin(t0)
+        repeat(8) { log.appendSample(sample(it)) }
+        log.appendIncident(incident(3))
+        log.appendIncident(incident(7))
+        // Simulate a crash mid-write of a later sample: no flush(), no end(), torn last line.
+        java.io.File(tmp.root, "$id.jsonl").appendText("{\"t\":\"s\",\"ts\":12")
+
+        val restarted = SessionLog(tmp.root)
+        val recovered = restarted.recoverUnfinished()
+        assertEquals(1, recovered.size)
+        assertEquals(id, recovered[0].id)
+        assertTrue(recovered[0].recovered)
+        assertNotNull(recovered[0].stopMs)
+        val loaded = restarted.load(id)!!
+        assertEquals(listOf("inc-3", "inc-7"), loaded.incidents.map { it.id })
+        assertTrue(loaded.info.recovered)
+        assertEquals(incident(7).timestampUtcMs, loaded.info.stopMs)
+        // A second start must not append another stop.
+        assertTrue(SessionLog(tmp.root).recoverUnfinished().isEmpty())
+    }
+
+    @Test
+    fun samplesAfterLastFlushMayBeLost_butIncidentsAreNot() {
+        val log = SessionLog(tmp.root, flushIntervalMs = 30_000)
+        val id = log.begin(t0)
+        log.appendSample(sample(1))
+        log.flushIfDue(t0 + 30_500) // sample 1 is on disk
+        log.appendSample(sample(2)) // still in the 30 s buffer
+        log.appendIncident(incident(3)) // fsynced immediately (also persists sample 2 as a side effect)
+        log.appendSample(sample(4)) // after the last flush; may be lost on a crash
+        // Process death: no flush(), no end(). Keep `log` alive so its writer is not finalized.
+
+        val restarted = SessionLog(tmp.root)
+        val recovered = restarted.recoverUnfinished()
+        assertEquals(1, recovered.size)
+        assertTrue(recovered[0].recovered)
+        val loaded = restarted.load(id)!!
+        assertEquals(listOf("inc-3"), loaded.incidents.map { it.id })
+        assertTrue(loaded.samples.any { it.timestampMs == sample(1).timestampMs })
+        assertFalse(
+            "sample recorded after the last fsync must not be required on disk",
+            loaded.samples.any { it.timestampMs == sample(4).timestampMs },
+        )
+        assertNotNull(loaded.info.stopMs)
     }
 
     @Test
@@ -112,10 +161,14 @@ class SessionLogTest {
         log.flush()
         java.io.File(tmp.root, "$id.jsonl").appendText("{\"t\":\"s\",\"ts\":12")
         val r = SessionLog(tmp.root)
-        r.recoverUnfinished()
+        val recovered = r.recoverUnfinished()
+        assertEquals(1, recovered.size)
+        assertTrue(recovered[0].recovered)
         val loaded = r.load(id)!!
         assertEquals(5, loaded.samples.size)
         assertEquals(sample(4).timestampMs, loaded.info.stopMs)
+        assertTrue(loaded.info.recovered)
+        assertTrue(SessionLog(tmp.root).recoverUnfinished().isEmpty())
     }
 
     @Test
@@ -161,7 +214,7 @@ class SessionLogTest {
         val n = StarPulseViewModel.reportSourceNote(online = false, bridgeReached = false, recovered = true)!!
         assertTrue(n.contains("map tiles unavailable offline"))
         assertTrue(n.contains("phone's saved log"))
-        assertTrue(n.contains("Recovered"))
+        assertTrue(n.contains("Recovered after app closed"))
         assertNotNull(n)
     }
 }

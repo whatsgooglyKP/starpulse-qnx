@@ -206,6 +206,9 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         dropsJob?.cancel()
+        // 2 s loop refreshes the Signal drops UI. flushIfDue() is a cheap elapsed-time
+        // check; the session is written to disk about every 30 s, on stop, and when
+        // the app leaves the screen (onAppBackgrounded -> flush()).
         dropsJob = viewModelScope.launch(Dispatchers.Default) {
             while (isActive) {
                 refreshSignalDrops()
@@ -477,7 +480,7 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
             val parts = ArrayList<String>()
             if (!bridgeReached) parts += "QNX bridge not reachable: built from this phone's saved log."
             if (!online) parts += "No internet: map tiles unavailable offline (lat/lon grid), coordinates instead of road names."
-            if (recovered) parts += "Recovered drive: the app closed before Stop, so it ends at the last saved reading."
+            if (recovered) parts += "Recovered after app closed: this report ends at the last saved reading."
             return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
         }
     }

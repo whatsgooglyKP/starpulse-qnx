@@ -783,8 +783,8 @@ private fun DriveReportCard(
         Text(
             "Builds a report for one drive, start to stop: a map of the route with the section that needs the most " +
                 "attention, plain-language findings, what to check on your next drive and where to test next. Uses the " +
-                "QNX outage_monitor capture when reachable, otherwise this phone's own log, which is saved every few " +
-                "seconds while recording, so it works offline and after the app closes.",
+                "QNX outage_monitor capture when reachable, otherwise this phone's own log, which is saved about " +
+                "every 30 s, as each incident happens, at stop, and whenever the app leaves the screen, so it works offline and after the app closes.",
             color = HudColors.TextMuted,
             fontSize = 12.sp,
         )
@@ -811,7 +811,7 @@ private fun DriveReportCard(
         }
         Spacer(Modifier.height(8.dp))
         val status = when {
-            streaming -> "Recording, saved on this phone every few seconds. Tap to stop and generate this drive's report."
+            streaming -> "Recording, saved on this phone about every 30 s, and immediately when an incident is logged or the app leaves the screen. Tap to stop and generate this drive's report."
             !sessionStopped -> "Start and stop a recording to generate its report."
             state is ReportUiState.Generating -> "Reading the QNX capture if reachable, naming roads and drawing the map…"
             state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}" +
@@ -820,7 +820,7 @@ private fun DriveReportCard(
             state is ReportUiState.Failed -> state.message
             !hasData -> "No phone data in this session; the report will use the QNX capture if it is reachable."
             session?.recovered == true ->
-                "Ready: recovered drive. The app closed before Stop, so this report ends at the last saved reading."
+                "Ready: Recovered after app closed. This report ends at the last saved reading."
             else -> "Ready: the report covers the selected recording, start to stop."
         }
         Text(status, color = HudColors.TextMuted, fontSize = 12.sp)
@@ -871,7 +871,7 @@ internal fun sessionLabel(info: SessionInfo, zone: java.util.TimeZone = java.uti
     val stop = info.stopMs ?: return day.format(java.util.Date(info.startMs)) + " (recording)"
     val mins = ((stop - info.startMs) / 60_000L).coerceAtLeast(0)
     return day.format(java.util.Date(info.startMs)) + " – " + t.format(java.util.Date(stop)) + " ($mins min)" +
-        if (info.recovered) " · recovered" else ""
+        if (info.recovered) " · Recovered after app closed" else ""
 }
 
 // ---------------------------------------------------------------- shared
