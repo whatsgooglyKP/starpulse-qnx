@@ -20,8 +20,11 @@ fun interface TileSource {
 class OsmTileSource(
     private val cacheDir: File,
     private val maxDownloads: Int = 48,
-    private val timeoutMs: Int = 8_000,
+    private val timeoutMs: Int = 4_000,
 ) : TileSource {
+
+    /** True once a download failed or the source was built with no download budget (offline). */
+    val wentOffline: Boolean get() = offline || maxDownloads == 0
 
     private var downloads = 0
     private var offline = false

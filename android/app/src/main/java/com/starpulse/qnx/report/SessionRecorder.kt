@@ -33,15 +33,16 @@ class SessionRecorder(private val maxSamples: Int = MAX_SAMPLES) {
     private val _hasData = MutableStateFlow(false)
     val hasData: StateFlow<Boolean> = _hasData.asStateFlow()
 
-    fun record(starlink: StarlinkSnapshot, vehicle: VehicleSnapshot, nowMs: Long = System.currentTimeMillis()) {
+    /** Records one sample and returns it, or null when the snapshot carried nothing useful. */
+    fun record(starlink: StarlinkSnapshot, vehicle: VehicleSnapshot, nowMs: Long = System.currentTimeMillis()): SessionSample? {
         val useful = starlink.connected ||
             starlink.popPingLatencyMs != null ||
             starlink.fractionObstructed != null ||
             starlink.bridgeReachable ||
             vehicle.hasFix
-        if (!useful) return
+        if (!useful) return null
         // Never record the post-stop "Streaming stopped" snapshot as a link loss.
-        if (starlink.status == "Streaming stopped") return
+        if (starlink.status == "Streaming stopped") return null
         val sample = SessionSample(
             timestampMs = nowMs,
             connected = if (starlink.bridgeReachable || starlink.connected) starlink.connected else null,
@@ -63,9 +64,13 @@ class SessionRecorder(private val maxSamples: Int = MAX_SAMPLES) {
             }
         }
         if (!_hasData.value) _hasData.value = true
+        return sample
     }
 
     fun snapshot(): List<SessionSample> = synchronized(lock) { items.toList() }
+
+    /** Drops everything (a new recording starts with an empty in-memory buffer; disk keeps old sessions). */
+    fun clear() = synchronized(lock) { items.clear() }
 
     fun isEmpty(): Boolean = synchronized(lock) { items.isEmpty() }
 

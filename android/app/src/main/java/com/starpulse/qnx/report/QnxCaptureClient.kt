@@ -7,7 +7,21 @@ import java.net.URL
 /** Fetches real outage_monitor logs from the QNX bridge (or the laptop relay in front of it). */
 object QnxCaptureClient {
 
-    fun fetch(host: String, port: Int = QnxStarlinkClient.STARLINK_HTTP_PORT): RemoteCapture {
+    /**
+     * Never throws. Probes `/health` first with a short timeout ([probeTimeoutMs]); if the
+     * bridge does not answer (airplane mode, laptop closed, relay down) it returns at once
+     * with the errors filled in so the report falls back to the phone's own log.
+     */
+    fun fetch(
+        host: String,
+        port: Int = QnxStarlinkClient.STARLINK_HTTP_PORT,
+        probeTimeoutMs: Int = PROBE_TIMEOUT_MS,
+    ): RemoteCapture {
+        val probe = get("$host:$port/health", timeoutMs = probeTimeoutMs, maxBytes = 4_096)
+        if (probe.body == null) {
+            val why = "bridge unreachable (" + (probe.error ?: "no answer") + ")"
+            return RemoteCapture(captureError = why, eventsError = why, metricsError = why)
+        }
         val capture = get("$host:$port/capture", timeoutMs = 15_000, maxBytes = MAX_CAPTURE_BYTES)
         val events = get("$host:$port/events", timeoutMs = 4_000, maxBytes = MAX_EVENTS_BYTES)
         val metrics = get("$host:$port/metrics", timeoutMs = 4_000, maxBytes = MAX_METRICS_BYTES)
@@ -27,7 +41,7 @@ object QnxCaptureClient {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL("http://$hostPortPath").openConnection() as HttpURLConnection).apply {
-                connectTimeout = timeoutMs
+                connectTimeout = minOf(timeoutMs, CONNECT_TIMEOUT_MS)
                 readTimeout = timeoutMs
                 requestMethod = "GET"
                 useCaches = false
@@ -60,6 +74,8 @@ object QnxCaptureClient {
         }
     }
 
+    const val PROBE_TIMEOUT_MS = 2_500
+    private const val CONNECT_TIMEOUT_MS = 3_000
     private const val MAX_CAPTURE_BYTES = 8_000_000
     private const val MAX_EVENTS_BYTES = 1_000_000
     private const val MAX_METRICS_BYTES = 64_000

@@ -22,6 +22,9 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.atan
+import kotlin.math.ceil
+import kotlin.math.sinh
 import kotlin.math.tan
 
 /**
@@ -417,6 +420,21 @@ object DriveReportRenderer {
             }
         }
 
+        if (drewTiles == 0) {
+            // Offline (airplane mode / no internet): no base map, so draw a lat/lon grid instead.
+            fun lonAt(x: Float) = ((x - left) * PX_PER_PT + ox) / sc / (256.0 * 2.0.pow(z)) * 360.0 - 180.0
+            fun latAt(y: Float): Double {
+                val wy = ((y - top) * PX_PER_PT + oy) / sc / (256.0 * 2.0.pow(z))
+                return Math.toDegrees(atan(sinh(PI * (1.0 - 2.0 * wy))))
+            }
+            drawLatLonGrid(
+                c, left, top, w, h,
+                lonAt(left), lonAt(left + w), latAt(top + h), latAt(top),
+                { lon -> (left + (worldX(lon, z) * sc - ox) / PX_PER_PT).toFloat() },
+                { lat -> (top + (worldY(lat, z) * sc - oy) / PX_PER_PT).toFloat() },
+            )
+        }
+
         // Route in white, worst section in thicker blue.
         if (r.route.size >= 2) {
             val path = Path()
@@ -478,10 +496,57 @@ object DriveReportRenderer {
             c.drawText(t, rect.left + 4f, rect.bottom - 3.5f, ap)
         } else {
             val ap = paint(MUTED, 6.5f)
-            c.drawText("Map tiles unavailable: route only", left + w - ap.measureText("Map tiles unavailable: route only") - 4f, top + h - 4f, ap)
+            val t = OFFLINE_MAP_NOTE
+            val tw = ap.measureText(t)
+            val rect = RectF(left + w - tw - 8f, top + h - 12f, left + w, top + h)
+            c.drawRect(rect, fill(BLACK))
+            c.drawText(t, rect.left + 4f, rect.bottom - 3.5f, ap)
         }
         c.restore()
         c.drawRect(frame, stroke(RULE, 1f))
+    }
+
+    /** Shown on the map when no OSM tile could be loaded (no network and nothing cached). */
+    const val OFFLINE_MAP_NOTE = "Map tiles unavailable offline: route drawn on a lat/lon grid"
+
+    private val GRID_STEPS = doubleArrayOf(0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0)
+
+    /** Picks a grid step that gives about 3 to 6 lines across [span] degrees. */
+    internal fun gridStep(span: Double): Double = GRID_STEPS.firstOrNull { span / it <= 6.0 } ?: GRID_STEPS.last()
+
+    private fun drawLatLonGrid(
+        c: Canvas, left: Float, top: Float, w: Float, h: Float,
+        minLon: Double, maxLon: Double, minLat: Double, maxLat: Double,
+        xOf: (Double) -> Float, yOf: (Double) -> Float,
+    ) {
+        val line = stroke(RULE, 0.6f)
+        val lp = paint(MUTED, 6f)
+        val lonStep = gridStep(maxLon - minLon)
+        val latStep = gridStep(maxLat - minLat)
+        val lonDec = decimalsFor(lonStep)
+        val latDec = decimalsFor(latStep)
+        var lon = ceil(minLon / lonStep) * lonStep
+        while (lon <= maxLon) {
+            val x = xOf(lon)
+            c.drawLine(x, top, x, top + h, line)
+            c.drawText(String.format(Locale.US, "%.${lonDec}f°", lon), x + 2f, top + 8f, lp)
+            lon += lonStep
+        }
+        var lat = ceil(minLat / latStep) * latStep
+        while (lat <= maxLat) {
+            val y = yOf(lat)
+            c.drawLine(left, y, left + w, y, line)
+            c.drawText(String.format(Locale.US, "%.${latDec}f°", lat), left + 3f, y - 2f, lp)
+            lat += latStep
+        }
+    }
+
+    private fun decimalsFor(step: Double): Int = when {
+        step >= 1.0 -> 0
+        step >= 0.1 -> 1
+        step >= 0.01 -> 2
+        step >= 0.001 -> 3
+        else -> 4
     }
 
     /** Grayscale, darkened OSM tiles so the white route and blue highlight stand out (and no red survives). */

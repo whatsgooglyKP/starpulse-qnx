@@ -38,6 +38,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,7 +67,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.content.ActivityNotFoundException
 import com.starpulse.qnx.ReportUiState
+import com.starpulse.qnx.RecordingSession
 import com.starpulse.qnx.StarPulseViewModel
+import com.starpulse.qnx.network.BridgeDiscovery
+import com.starpulse.qnx.report.SessionInfo
 import com.starpulse.qnx.report.BlackBoxParsers
 import com.starpulse.qnx.report.DriveRules
 import com.starpulse.qnx.report.DropMetric
@@ -110,6 +114,8 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
     val reportState by vm.reportState.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
     val signalDrops by vm.signalDrops.collectAsStateWithLifecycle()
+    val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
+    val discoveryNote by vm.discoveryNote.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val hasReportData = sessionHasData || route.points.isNotEmpty() || incidents.isNotEmpty()
 
@@ -175,6 +181,8 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 permissionMessage = permissionMessage,
                 onSave = vm::saveSettings,
                 onToggle = onToggle,
+                discoveryNote = discoveryNote,
+                onFindLaptop = vm::findBridgeNow,
             )
         }
         item { PhoneReadoutsCard(streaming, vehicle, phoneCardTitle(context.contentResolver)) }
@@ -196,9 +204,11 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         }
         item {
             DriveReportCard(
-                hasData = hasReportData,
+                hasData = hasReportData || session?.id != null,
                 streaming = streaming,
-                sessionStopped = session?.stopMs != null,
+                session = session,
+                savedSessions = savedSessions,
+                onSelectSession = vm::selectSession,
                 state = reportState,
                 onGenerate = vm::generateReport,
                 onShare = { uri ->
@@ -298,11 +308,16 @@ private fun SettingsBar(
     permissionMessage: String?,
     onSave: (String, String) -> Unit,
     onToggle: () -> Unit,
+    discoveryNote: String? = null,
+    onFindLaptop: () -> Unit = {},
 ) {
     var host by rememberSaveable { mutableStateOf(settings.qnxHost) }
     var key by rememberSaveable { mutableStateOf(settings.cloudApiKey) }
+    var lastSavedHost by rememberSaveable { mutableStateOf(settings.qnxHost) }
     LaunchedEffect(settings) {
-        if (host.isEmpty()) host = settings.qnxHost
+        // Follow auto-discovery / saves unless the user is mid-edit with a different value.
+        if (host.isEmpty() || host.trim() == lastSavedHost) host = settings.qnxHost
+        lastSavedHost = settings.qnxHost
         if (key.isEmpty()) key = settings.cloudApiKey
     }
     val dirty = host.trim() != settings.qnxHost || key.trim() != settings.cloudApiKey
@@ -325,7 +340,7 @@ private fun SettingsBar(
         OutlinedTextField(
             value = host,
             onValueChange = { host = it },
-            label = { Text("QNX bridge host IP") },
+            label = { Text("QNX bridge host IP (blank = find automatically)") },
             placeholder = { Text(SettingsStore.DEFAULT_HOST_HINT) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
@@ -355,12 +370,18 @@ private fun SettingsBar(
         )
         if (!settings.hasUsableHost) {
             Text(
-                "Enter the LAN IP of the machine running the QNX bridge to stream to QNX. " +
-                    "Until then sensors run locally only.",
+                "Leave blank: when you start streaming the app looks for the laptop relay on this Wi-Fi " +
+                    "(UDP broadcast, port ${BridgeDiscovery.DISCOVERY_PORT}). Or type the laptop's Wi-Fi IP.",
                 color = HudColors.Amber,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 4.dp),
             )
+        }
+        discoveryNote?.let {
+            Text(it, color = HudColors.TextMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+        TextButton(onClick = { dismissKeyboard(); onFindLaptop() }, modifier = Modifier.padding(top = 2.dp)) {
+            Text("Find laptop on this Wi-Fi", color = HudColors.Cyan, fontWeight = FontWeight.SemiBold)
         }
         permissionMessage?.let {
             Text(it, color = HudColors.Amber, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
@@ -748,17 +769,22 @@ private fun SignalDropRow(d: SignalDrop, place: String) {
 private fun DriveReportCard(
     hasData: Boolean,
     streaming: Boolean,
-    sessionStopped: Boolean,
+    session: RecordingSession?,
+    savedSessions: List<SessionInfo>,
+    onSelectSession: (String) -> Unit,
     state: ReportUiState,
     onGenerate: () -> Unit,
     onShare: (android.net.Uri) -> Unit,
 ) {
-    val enabled = !streaming && sessionStopped && state !is ReportUiState.Generating
+    val sessionStopped = session?.stopMs != null
+    // Usable while recording too: tapping it stops the recording, then generates.
+    val enabled = (streaming || sessionStopped) && state !is ReportUiState.Generating
     HudCard(title = "Drive Report") {
         Text(
-            "After you stop recording, builds a report for that drive, start to stop: a map of the route with the " +
-                "section that needs the most attention, plain-language findings, what to check on your next drive " +
-                "and where to test next. Uses the QNX outage_monitor capture when reachable, otherwise this phone's log.",
+            "Builds a report for one drive, start to stop: a map of the route with the section that needs the most " +
+                "attention, plain-language findings, what to check on your next drive and where to test next. Uses the " +
+                "QNX outage_monitor capture when reachable, otherwise this phone's own log, which is saved every few " +
+                "seconds while recording, so it works offline and after the app closes.",
             color = HudColors.TextMuted,
             fontSize = 12.sp,
         )
@@ -777,7 +803,7 @@ private fun DriveReportCard(
             Text(
                 when (state) {
                     is ReportUiState.Generating -> "Generating report…"
-                    else -> "Generate Report"
+                    else -> if (streaming) "Stop & Generate Report" else "Generate Report"
                 },
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
@@ -785,16 +811,39 @@ private fun DriveReportCard(
         }
         Spacer(Modifier.height(8.dp))
         val status = when {
-            streaming -> "Recording. Stop streaming to generate the report for this drive."
+            streaming -> "Recording, saved on this phone every few seconds. Tap to stop and generate this drive's report."
             !sessionStopped -> "Start and stop a recording to generate its report."
-            state is ReportUiState.Generating -> "Reading the QNX capture, naming roads and drawing the map…"
+            state is ReportUiState.Generating -> "Reading the QNX capture if reachable, naming roads and drawing the map…"
             state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}" +
+                (state.sourceNote?.let { "\n$it" } ?: "") +
                 (state.bridgeNote?.let { "\n$it" } ?: "")
             state is ReportUiState.Failed -> state.message
             !hasData -> "No phone data in this session; the report will use the QNX capture if it is reachable."
-            else -> "Ready: the report covers your last recording, start to stop."
+            session?.recovered == true ->
+                "Ready: recovered drive. The app closed before Stop, so this report ends at the last saved reading."
+            else -> "Ready: the report covers the selected recording, start to stop."
         }
         Text(status, color = HudColors.TextMuted, fontSize = 12.sp)
+        val choices = savedSessions.filter { it.stopMs != null }
+        if (!streaming && choices.size > 1) {
+            Spacer(Modifier.height(8.dp))
+            Text("Saved drives on this phone", color = HudColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            choices.forEach { info ->
+                val selected = info.id == session?.id
+                OutlinedButton(
+                    onClick = { onSelectSession(info.id) },
+                    border = BorderStroke(1.dp, if (selected) HudColors.Cyan else HudColors.PanelBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                ) {
+                    Text(
+                        sessionLabel(info) + if (selected) "  ✓" else "",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        }
         if (state is ReportUiState.Saved) {
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
@@ -813,6 +862,16 @@ private fun DriveReportCard(
             modifier = Modifier.padding(top = 8.dp),
         )
     }
+}
+
+/** "Dec 5, 10:42 AM – 11:07 AM EST (25 min)" in the phone's time zone. */
+internal fun sessionLabel(info: SessionInfo, zone: java.util.TimeZone = java.util.TimeZone.getDefault()): String {
+    val day = java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.US).apply { timeZone = zone }
+    val t = java.text.SimpleDateFormat("h:mm a z", java.util.Locale.US).apply { timeZone = zone }
+    val stop = info.stopMs ?: return day.format(java.util.Date(info.startMs)) + " (recording)"
+    val mins = ((stop - info.startMs) / 60_000L).coerceAtLeast(0)
+    return day.format(java.util.Date(info.startMs)) + " – " + t.format(java.util.Date(stop)) + " ($mins min)" +
+        if (info.recovered) " · recovered" else ""
 }
 
 // ---------------------------------------------------------------- shared

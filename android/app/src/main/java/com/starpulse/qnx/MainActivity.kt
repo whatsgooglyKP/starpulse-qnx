@@ -21,4 +21,10 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStop() {
+        // Put buffered drive readings on disk before Android may kill the process.
+        viewModel.onAppBackgrounded()
+        super.onStop()
+    }
 }

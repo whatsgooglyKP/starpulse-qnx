@@ -1,12 +1,16 @@
 package com.starpulse.qnx
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.starpulse.qnx.ai.HybridOutageEngine
 import com.starpulse.qnx.data.SettingsStore
 import com.starpulse.qnx.data.StarPulseSettings
+import com.starpulse.qnx.network.BridgeDiscovery
 import com.starpulse.qnx.network.QnxStarlinkClient
 import com.starpulse.qnx.report.BlackBoxParsers
 import com.starpulse.qnx.report.BlackBoxReportBuilder
@@ -21,7 +25,12 @@ import com.starpulse.qnx.report.ReportPoster
 import com.starpulse.qnx.report.QnxCaptureClient
 import com.starpulse.qnx.report.SignalDrop
 import com.starpulse.qnx.report.RemoteCapture
+import com.starpulse.qnx.report.RoadNamer
+import com.starpulse.qnx.report.SessionInfo
+import com.starpulse.qnx.report.SessionLog
 import com.starpulse.qnx.report.SessionRecorder
+import com.starpulse.qnx.report.SessionSample
+import com.starpulse.qnx.ai.OutageIncident
 import com.starpulse.qnx.route.RoutePoint
 import com.starpulse.qnx.route.RouteTrail
 import com.starpulse.qnx.sensors.VehicleTelemetryStreamer
@@ -41,12 +50,35 @@ import kotlinx.coroutines.withContext
 sealed class ReportUiState {
     data object Idle : ReportUiState()
     data object Generating : ReportUiState()
-    data class Saved(val pdfName: String, val jsonName: String, val pdfUri: Uri, val bridgeNote: String? = null) : ReportUiState()
+    data class Saved(
+        val pdfName: String,
+        val jsonName: String,
+        val pdfUri: Uri,
+        val bridgeNote: String? = null,
+        /** Set when the report was built without network (no map tiles / road names) or without the bridge. */
+        val sourceNote: String? = null,
+    ) : ReportUiState()
     data class Failed(val message: String) : ReportUiState()
 }
 
-/** One recording session: Start Streaming to Stop Streaming. */
-data class RecordingSession(val startMs: Long, val stopMs: Long?)
+/**
+ * One recording session: Start Streaming to Stop Streaming.
+ * [id] names its file in `filesDir/sessions`; [recovered] means the app closed before Stop
+ * and [stopMs] is the time of the last reading saved on the phone.
+ */
+data class RecordingSession(
+    val startMs: Long,
+    val stopMs: Long?,
+    val id: String? = null,
+    val recovered: Boolean = false,
+)
+
+/** Phone-side data for one session, read back from disk (or memory if disk failed). */
+internal data class SessionData(
+    val samples: List<SessionSample>,
+    val trail: RouteTrail,
+    val incidents: List<OutageIncident>,
+)
 
 /** Wires the real-hardware streamers, the QNX poller and the hybrid AI engine together. */
 class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
@@ -64,6 +96,9 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
     )
     val sessionRecorder = SessionRecorder()
 
+    /** Every recording is also appended to app-private storage so it survives no network / app death. */
+    private val sessionLog = SessionLog(File(app.filesDir, "sessions"))
+
     private val _streaming = MutableStateFlow(false)
     val streaming: StateFlow<Boolean> = _streaming.asStateFlow()
 
@@ -75,18 +110,30 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
     val reportState: StateFlow<ReportUiState> = _reportState.asStateFlow()
 
     private val _session = MutableStateFlow<RecordingSession?>(null)
-    /** The current or most recent recording session; the Drive Report covers exactly this window. */
+    /** The current or selected recording session; the Drive Report covers exactly this window. */
     val session: StateFlow<RecordingSession?> = _session.asStateFlow()
+
+    private val _savedSessions = MutableStateFlow<List<SessionInfo>>(emptyList())
+    /** Sessions saved on this phone (newest first, last [SessionLog.KEEP_SESSIONS]). */
+    val savedSessions: StateFlow<List<SessionInfo>> = _savedSessions.asStateFlow()
 
     private val _signalDrops = MutableStateFlow<List<SignalDrop>>(emptyList())
     /** Signal drops detected from this session's real dish + GPS samples (refreshed every 2 s). */
     val signalDrops: StateFlow<List<SignalDrop>> = _signalDrops.asStateFlow()
 
+    private val _discoveredHost = MutableStateFlow<String?>(null)
+    /** Laptop relay found on this Wi-Fi by UDP broadcast (port 9203), if any. */
+    val discoveredHost: StateFlow<String?> = _discoveredHost.asStateFlow()
+
+    private val _discoveryNote = MutableStateFlow<String?>(null)
+    val discoveryNote: StateFlow<String?> = _discoveryNote.asStateFlow()
+
     private val roadNamer by lazy { NominatimRoadNamer(File(app.filesDir, "geocode_cache.json")) }
-    private val tileSource by lazy { OsmTileSource(File(app.cacheDir, "osm_tiles")) }
+    private val tileCacheDir by lazy { File(app.cacheDir, "osm_tiles") }
 
     private var recordJob: Job? = null
     private var dropsJob: Job? = null
+    private var discoveryJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -103,7 +150,22 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
                     obstructed = starlinkClient.snapshot.value.currentlyObstructed == true,
                     timestampMs = v.fixUtcMs ?: System.currentTimeMillis(),
                 )
+                val before = _route.value
                 _route.update { it.withPoint(point) }
+                if (_streaming.value && _route.value !== before) sessionLog.appendPoint(point)
+            }
+        }
+        // Restore the last drive from disk. A session the app never stopped (killed, phone
+        // restarted, laptop closed mid-drive) is closed at its last saved reading so
+        // Generate Report works right away, with or without network.
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { sessionLog.recoverUnfinished() }
+            val list = runCatching { sessionLog.list() }.getOrDefault(emptyList())
+            _savedSessions.value = list
+            val latest = list.firstOrNull { it.stopMs != null }
+            if (latest != null && _session.value == null && !_streaming.value) {
+                _session.value = RecordingSession(latest.startMs, latest.stopMs, latest.id, latest.recovered)
+                refreshDropsFromDisk(latest.id)
             }
         }
     }
@@ -112,8 +174,9 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         _route.value = RouteTrail(startedAtMs = System.currentTimeMillis())
     }
 
+    /** Manual host wins when set; otherwise the relay found by broadcast discovery. */
     private fun hostOrNull(s: StarPulseSettings = settings.value): String? =
-        if (s.hasUsableHost) s.qnxHost else null
+        if (s.hasUsableHost) s.qnxHost else _discoveredHost.value
 
     fun startStreaming() {
         if (_streaming.value) return
@@ -122,19 +185,90 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         starlinkClient.start(host)
         engine.watch(starlinkClient.snapshot)
         _streaming.value = true
-        _session.value = RecordingSession(startMs = System.currentTimeMillis(), stopMs = null)
+        val startMs = System.currentTimeMillis()
+        val id = runCatching { sessionLog.begin(startMs) }.getOrNull()
+        _session.value = RecordingSession(startMs = startMs, stopMs = null, id = id)
         _signalDrops.value = emptyList()
         _reportState.value = ReportUiState.Idle
         recordJob?.cancel()
-        recordJob = viewModelScope.launch {
-            combine(starlinkClient.snapshot, vehicleStreamer.snapshot) { sl, v -> sl to v }
-                .collect { (sl, v) -> sessionRecorder.record(sl, v) }
+        recordJob = viewModelScope.launch(Dispatchers.Default) {
+            launch {
+                combine(starlinkClient.snapshot, vehicleStreamer.snapshot) { sl, v -> sl to v }
+                    .collect { (sl, v) -> sessionRecorder.record(sl, v)?.let(sessionLog::appendSample) }
+            }
+            launch {
+                val seen = HashSet<String>()
+                engine.incidents.collect { list ->
+                    list.filter { it.timestampUtcMs >= startMs && seen.add(it.id) }
+                        .sortedBy { it.timestampUtcMs }
+                        .forEach(sessionLog::appendIncident)
+                }
+            }
         }
         dropsJob?.cancel()
         dropsJob = viewModelScope.launch(Dispatchers.Default) {
             while (isActive) {
                 refreshSignalDrops()
+                sessionLog.flushIfDue()
                 delay(2_000)
+            }
+        }
+        refreshSavedSessions()
+        startDiscoveryLoop()
+    }
+
+    /**
+     * While streaming: if no host is set, or the current host stops answering, broadcast for
+     * the laptop relay and switch to it. The manual field stays an override (and is auto-filled).
+     */
+    private fun startDiscoveryLoop() {
+        discoveryJob?.cancel()
+        discoveryJob = viewModelScope.launch(Dispatchers.IO) {
+            if (hostOrNull() != null) delay(6_000) // give a typed host a chance first
+            var misses = 0
+            while (isActive) {
+                val needed = hostOrNull() == null || !starlinkClient.snapshot.value.bridgeReachable
+                if (needed) {
+                    val found = BridgeDiscovery.discover(getApplication())
+                    if (found != null) {
+                        misses = 0
+                        applyDiscovered(found.host)
+                    } else if (hostOrNull() == null && ++misses == 2) {
+                        _discoveryNote.value = "No laptop relay answered on this Wi-Fi yet (UDP ${BridgeDiscovery.DISCOVERY_PORT}). " +
+                            "Is StartStarPulse running and the phone on the same Wi-Fi?"
+                    }
+                }
+                delay(if (hostOrNull() == null) 3_000 else 10_000)
+            }
+        }
+    }
+
+    private fun applyDiscovered(host: String) {
+        _discoveredHost.value = host
+        val s = settings.value
+        if (s.qnxHost != host) {
+            // Blank or stale (unreachable) saved host: auto-fill the found one; the field stays editable.
+            settingsStore.update(host, s.cloudApiKey)
+            _discoveryNote.value = "Found the laptop relay at $host on this Wi-Fi."
+            if (_streaming.value) {
+                engine.resetLinkState()
+                vehicleStreamer.updateTarget(host)
+                starlinkClient.updateHost(host)
+            }
+        }
+    }
+
+    /** "Find laptop" button: one broadcast probe right now. */
+    fun findBridgeNow() {
+        _discoveryNote.value = "Searching this Wi-Fi for the laptop relay…"
+        viewModelScope.launch(Dispatchers.IO) {
+            val found = BridgeDiscovery.discover(getApplication(), timeoutMs = 3_000)
+            if (found != null) {
+                applyDiscovered(found.host)
+                _discoveryNote.value = "Found the laptop relay at ${found.host} on this Wi-Fi."
+            } else {
+                _discoveryNote.value = "No laptop relay answered. Start it with StartStarPulse.bat and keep the phone " +
+                    "on the same Wi-Fi as the laptop. You can still type the IP."
             }
         }
     }
@@ -151,6 +285,29 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         _signalDrops.value = drops
     }
 
+    private fun refreshDropsFromDisk(id: String) {
+        val p = runCatching { sessionLog.load(id) }.getOrNull() ?: return
+        val drops = if (p.samples.isNotEmpty()) DriveAnalysis.detectDrops(BlackBoxParsers.ticksFromPhone(p.samples))
+        else DriveAnalysis.dropsFromIncidents(p.incidents)
+        if (_session.value?.id == id) _signalDrops.value = drops
+    }
+
+    private fun refreshSavedSessions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _savedSessions.value = runCatching { sessionLog.list() }.getOrDefault(emptyList())
+        }
+    }
+
+    /** Picks a saved session (not while recording) as the one Generate Report covers. */
+    fun selectSession(id: String) {
+        if (_streaming.value || _reportState.value is ReportUiState.Generating) return
+        val info = _savedSessions.value.firstOrNull { it.id == id } ?: return
+        if (info.stopMs == null) return
+        _session.value = RecordingSession(info.startMs, info.stopMs, info.id, info.recovered)
+        _reportState.value = ReportUiState.Idle
+        viewModelScope.launch(Dispatchers.IO) { refreshDropsFromDisk(id) }
+    }
+
     fun stopStreaming() {
         if (!_streaming.value) return
         // Stop recording and the engine first so "stream stopped" is never logged as a Starlink outage.
@@ -158,12 +315,22 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         recordJob = null
         dropsJob?.cancel()
         dropsJob = null
-        _session.update { it?.copy(stopMs = System.currentTimeMillis()) }
+        discoveryJob?.cancel()
+        discoveryJob = null
+        val stopMs = System.currentTimeMillis()
+        _session.update { it?.copy(stopMs = stopMs) }
+        runCatching { sessionLog.end(stopMs) }
         viewModelScope.launch(Dispatchers.Default) { refreshSignalDrops() }
+        refreshSavedSessions()
         engine.stopWatching()
         starlinkClient.stop()
         vehicleStreamer.stop()
         _streaming.value = false
+    }
+
+    /** Called when the activity leaves the screen: put buffered readings on disk now. */
+    fun onAppBackgrounded() {
+        viewModelScope.launch(Dispatchers.IO) { runCatching { sessionLog.flush() } }
     }
 
     fun saveSettings(qnxHost: String, cloudApiKey: String) {
@@ -177,50 +344,83 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Builds the Drive Report for the last finished recording session (start to stop). */
+    private fun hasValidatedInternet(): Boolean = runCatching {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(false)
+
+    /** Phone data for [s]: the on-disk log (complete, survives restarts), else what is in memory. */
+    private fun loadSessionData(s: RecordingSession): SessionData {
+        val end = s.stopMs ?: Long.MAX_VALUE
+        val persisted = s.id?.let { runCatching { sessionLog.load(it) }.getOrNull() }
+        val memSamples = sessionRecorder.snapshot().filter { it.timestampMs >= s.startMs && it.timestampMs <= end }
+        val memPoints = _route.value.points.filter { it.timestampMs >= s.startMs && it.timestampMs <= end }
+        val memIncidents = engine.incidents.value.filter { it.timestampUtcMs >= s.startMs && it.timestampUtcMs <= end }
+        return mergeSessionData(persisted?.samples, persisted?.points, persisted?.incidents, memSamples, memPoints, memIncidents, s.startMs)
+    }
+
+    /**
+     * Builds the Drive Report for the selected session (start to stop). Tapping it while
+     * recording stops the recording first. Works with no network: the bridge gets a short
+     * probe, then the phone's saved log is used; the map degrades to a lat/lon grid.
+     */
     fun generateReport() {
         if (_reportState.value is ReportUiState.Generating) return
+        if (_streaming.value) stopStreaming()
         val session = _session.value
-        if (session?.stopMs == null) {
-            _reportState.value = ReportUiState.Failed("Stop the recording to generate its report")
+        val stopMs = session?.stopMs
+        if (session == null || stopMs == null) {
+            _reportState.value = ReportUiState.Failed("Start and stop a recording to generate its report")
             return
         }
         val app = getApplication<Application>()
-        val host = hostOrNull()
-        val samples = sessionRecorder.snapshot()
-        val trail = _route.value
-        val incidents = engine.incidents.value
-        if (!BlackBoxReportBuilder.hasReportableData(
-                phoneSamples = samples.filter { it.timestampMs >= session.startMs && it.timestampMs <= session.stopMs },
-                trail = trail.copy(points = trail.points.filter { it.timestampMs >= session.startMs }),
-                phoneIncidents = incidents.filter { it.timestampUtcMs >= session.startMs },
-            ) && host == null
-        ) {
-            _reportState.value = ReportUiState.Failed("No data was recorded in this session")
-            return
-        }
         _reportState.value = ReportUiState.Generating
         viewModelScope.launch {
             try {
-                val remote = withContext(Dispatchers.IO) {
-                    if (host != null) QnxCaptureClient.fetch(host) else RemoteCapture()
+                val data = withContext(Dispatchers.IO) { loadSessionData(session) }
+                val online = hasValidatedInternet()
+                val host = hostOrNull() ?: withContext(Dispatchers.IO) {
+                    BridgeDiscovery.discover(app, timeoutMs = 2_000)?.host?.also { _discoveredHost.value = it }
                 }
+                val remote = withContext(Dispatchers.IO) {
+                    if (host != null) QnxCaptureClient.fetch(host) else RemoteCapture(captureError = "no bridge host set")
+                }
+                if (!BlackBoxReportBuilder.hasReportableData(
+                        remote = remote,
+                        phoneSamples = data.samples,
+                        trail = data.trail,
+                        phoneIncidents = data.incidents,
+                    )
+                ) {
+                    _reportState.value = ReportUiState.Failed("No data was recorded in this session")
+                    return@launch
+                }
+                // Fresh tile source per report so an earlier offline failure is retried; offline = cache only.
+                val tiles = OsmTileSource(tileCacheDir, maxDownloads = if (online) 48 else 0)
+                val namer: RoadNamer = if (online) roadNamer.also { it.resetBudget() }
+                else RoadNamer { lat, lon -> roadNamer.cached(lat, lon) }
                 val report = withContext(Dispatchers.IO) {
-                    roadNamer.resetBudget()
                     DriveReportBuilder.build(
                         generatedAtMs = System.currentTimeMillis(),
                         sessionStartMs = session.startMs,
-                        sessionEndMs = session.stopMs,
+                        sessionEndMs = stopMs,
                         remote = remote,
-                        phoneSamples = samples,
-                        trail = trail,
-                        phoneIncidents = incidents,
-                        roadNamer = roadNamer,
+                        phoneSamples = data.samples,
+                        trail = data.trail,
+                        phoneIncidents = data.incidents,
+                        roadNamer = namer,
                     )
                 }
-                val saved = withContext(Dispatchers.IO) { DriveReportStore.save(app, report, tileSource) }
+                val saved = withContext(Dispatchers.IO) { DriveReportStore.save(app, report, tiles) }
+                val sourceNote = reportSourceNote(
+                    online = online && !tiles.wentOffline,
+                    bridgeReached = remote.captureJsonl != null || remote.eventsJson != null,
+                    recovered = session.recovered,
+                )
                 // Show the saved PDF first; adding the Mission Control row never blocks or breaks it.
-                _reportState.value = ReportUiState.Saved(saved.pdfDisplayName, saved.jsonDisplayName, saved.pdfUri)
+                _reportState.value = ReportUiState.Saved(saved.pdfDisplayName, saved.jsonDisplayName, saved.pdfUri, sourceNote = sourceNote)
                 val note = if (host == null) {
                     PostResult.Failed("no bridge host set").note()
                 } else {
@@ -250,7 +450,35 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         super.onCleared()
     }
 
-    private companion object {
+    internal companion object {
         const val MAX_TRAIL_ACCURACY_M = 50f
+
+        /**
+         * Prefers the on-disk log (complete across restarts); falls back to memory when the
+         * disk copy is missing or shorter (e.g. storage full). Incidents are unioned by id.
+         */
+        fun mergeSessionData(
+            diskSamples: List<SessionSample>?,
+            diskPoints: List<RoutePoint>?,
+            diskIncidents: List<OutageIncident>?,
+            memSamples: List<SessionSample>,
+            memPoints: List<RoutePoint>,
+            memIncidents: List<OutageIncident>,
+            startMs: Long,
+        ): SessionData {
+            val samples = if (diskSamples != null && diskSamples.size >= memSamples.size) diskSamples else memSamples
+            val points = if (diskPoints != null && diskPoints.size >= memPoints.size) diskPoints else memPoints
+            val incidents = ((diskIncidents ?: emptyList()) + memIncidents).distinctBy { it.id }
+            return SessionData(samples, RouteTrail(points = points, startedAtMs = startMs), incidents)
+        }
+
+        /** One honest line about what the report could and could not use; null when everything was available. */
+        fun reportSourceNote(online: Boolean, bridgeReached: Boolean, recovered: Boolean): String? {
+            val parts = ArrayList<String>()
+            if (!bridgeReached) parts += "QNX bridge not reachable: built from this phone's saved log."
+            if (!online) parts += "No internet: map tiles unavailable offline (lat/lon grid), coordinates instead of road names."
+            if (recovered) parts += "Recovered drive: the app closed before Stop, so it ends at the last saved reading."
+            return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
+        }
     }
 }

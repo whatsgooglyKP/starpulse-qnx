@@ -22,7 +22,7 @@ class NominatimRoadNamer(
     private val cacheFile: File?,
     private val maxLookups: Int = 25,
     private val minIntervalMs: Long = 1_100L,
-    private val timeoutMs: Int = 8_000,
+    private val timeoutMs: Int = 4_000,
     private val endpoint: String = ENDPOINT,
 ) : RoadNamer {
 
