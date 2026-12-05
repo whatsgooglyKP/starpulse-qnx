@@ -9,12 +9,27 @@
 // recorder and HTTP telemetry bridge.
 //
 // Real-time loop (QNX native IPC):
-//   ChannelCreate(0) + ConnectAttach(_NTO_SIDE_CHANNEL) + SIGEV_PULSE_INIT
-//   + timer_create(CLOCK_MONOTONIC) fire a pulse every 250 ms at SCHED_FIFO
-//   priority 18. The loop thread blocks in MsgReceivePulse(), stamps each
-//   tick with ClockCycles(), reads /dev/starlink and /dev/vehicle with plain
-//   open/read/close (each read is an _IO_READ MsgSend to starlink_rm /
-//   vehicle_rm), and tracks tick-period jitter and loop latency.
+//   name_attach("starpulse_monitor") (or ChannelCreate(0) if that fails) +
+//   ConnectAttach(_NTO_SIDE_CHANNEL) + SIGEV_PULSE_INIT + timer_create
+//   (CLOCK_MONOTONIC) fire a pulse every 250 ms at SCHED_FIFO priority 18
+//   (set with the QNX-native SchedSet()). The loop thread blocks in
+//   MsgReceive(), stamps each tick with ClockCycles(), reads /dev/starlink and
+//   /dev/vehicle with plain open/read/close (each read is an _IO_READ MsgSend
+//   to starlink_rm / vehicle_rm, whose dispatch thread inherits priority 18),
+//   and tracks tick-period jitter and loop latency.
+//   starlink_rm also sends a kPulseDishSampleReady pulse after every fresh
+//   dish sample; the loop records the poller -> monitor hand-off latency
+//   (pulse value = sender's ClockCycles) and how old the dish sample is at
+//   each tick. Pulses are one-way and never block the sender.
+//
+// Priority bands (src/common/rt_sched.hpp):
+//   18 SCHED_FIFO  loop (main thread)            --prio
+//   12 SCHED_FIFO  io_writer: black box + capture --writer-prio (0 = default)
+//   10 default     HTTP bridge threads (created before the loop's bump)
+//   Disk I/O never runs on the loop: incidents and capture lines go to the
+//   io_writer through a bounded queue (256 lines; overflow is counted, never
+//   blocks), so a slow fsync can't push a tick past its 250 ms deadline.
+//   Shared mutexes are PTHREAD_PRIO_INHERIT.
 //
 // Incident detection (edge-triggered; each fires once per occurrence):
 //   STARLINK_DROP      dish connected true -> false
@@ -48,9 +63,10 @@
 //   outage_monitor [--http-port 9202] [--log <path>] [--period-ms 250]
 //                  [--prio 18] [--starlink <path>] [--vehicle <path>]
 //                  [--shock-g 1.65] [--shock-min-mph 3] [--ticks <n>]
-//                  [--capture <path>] [--no-capture]
+//                  [--capture <path>] [--no-capture] [--writer-prio 12]
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -78,6 +94,8 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/dispatch.h>
+#include <sys/iomsg.h>
 #include <sys/neutrino.h>
 #include <sys/syspage.h>
 
@@ -90,17 +108,20 @@
 #include "ipc_protocol.hpp"
 #include "mini_json.hpp"
 #include "qnx_timing.hpp"
+#include "rt_sched.hpp"
 
 namespace {
 
 namespace js = starpulse::json;
 namespace tmg = starpulse::timing;
+namespace rt = starpulse::rt;
 
 struct Config {
     std::uint16_t http_port = 9202;
     std::string log_path = "/tmp/starpulse_blackbox.jsonl";
     long period_ms = 250;
-    int prio = 18;
+    int prio = rt::kPrioMonitorLoop;
+    int writer_prio = rt::kPrioIoWriter;
     std::string starlink_path = "/dev/starlink";
     std::string vehicle_path = "/dev/vehicle";
     double shock_g = 1.65;
@@ -198,8 +219,23 @@ struct Shared {
     std::size_t rx_skew_next = 0;
     double gps_skew_last_ms = 0.0;
     bool gps_skew_has_last = false;
+    // Real-time bookkeeping.
+    rt::SchedInfo loop_sched;
+    rt::SchedInfo writer_sched;
+    rt::SchedInfo http_sched;
+    bool name_attached = false;
+    std::uint64_t data_ready_pulses = 0;
+    std::uint64_t last_data_ready_mono = 0;
+    std::vector<double> handoff_us;      // starlink_rm publish -> monitor receive (pulse)
+    std::vector<double> sample_age_us;   // age of the newest dish sample at each tick
+    std::size_t handoff_next = 0;
+    std::size_t sample_age_next = 0;
+    std::uint64_t write_queue_peak = 0;
+    std::uint64_t write_queue_dropped = 0;
 };
 
+// Re-initialised in main() as explicit PTHREAD_PRIO_INHERIT mutexes (the loop
+// at 18 shares g_mutex with HTTP threads at 10 and the io_writer at 12).
 pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 Shared g_shared;
 std::uint64_t g_start_mono_ns = 0;
@@ -369,6 +405,120 @@ struct TickInfo {
 
 int g_blackbox_fd = -1;
 
+// ------------------------------------------------------------------ io_writer
+// The real-time loop never touches the disk. It hands finished lines to the
+// io_writer thread (SCHED_FIFO --writer-prio, default 12) through a bounded
+// queue; if the queue is full the line is dropped and counted rather than
+// letting a slow write or fsync delay the next 250 ms tick.
+
+enum class WriteKind { kBlackbox, kCapture };
+
+struct WriteJob {
+    WriteKind kind;
+    std::string line;
+    std::uint64_t seq;
+};
+
+constexpr std::size_t kWriteQueueMax = 256;
+pthread_mutex_t g_wq_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_wq_cond = PTHREAD_COND_INITIALIZER;
+std::deque<WriteJob> g_wq;
+bool g_wq_stop = false;
+
+void enqueue_write(WriteKind kind, std::string line, std::uint64_t seq) {
+    bool queued = false;
+    std::size_t depth = 0;
+    pthread_mutex_lock(&g_wq_mutex);
+    if (g_wq.size() < kWriteQueueMax) {
+        g_wq.push_back(WriteJob{kind, std::move(line), seq});
+        depth = g_wq.size();
+        queued = true;
+        pthread_cond_signal(&g_wq_cond);
+    }
+    pthread_mutex_unlock(&g_wq_mutex);
+    pthread_mutex_lock(&g_mutex);
+    if (queued) {
+        if (depth > g_shared.write_queue_peak) g_shared.write_queue_peak = depth;
+    } else {
+        ++g_shared.write_queue_dropped;
+        if (kind == WriteKind::kBlackbox) {
+            ++g_shared.blackbox_write_errors;
+        } else {
+            ++g_shared.capture_errors;
+        }
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+std::size_t write_queue_depth() {
+    pthread_mutex_lock(&g_wq_mutex);
+    const std::size_t n = g_wq.size();
+    pthread_mutex_unlock(&g_wq_mutex);
+    return n;
+}
+
+// io_writer thread: append + fsync one incident line.
+void blackbox_write(const WriteJob& j) {
+    bool wrote = false;
+    if (g_blackbox_fd >= 0) {
+        const std::string l = j.line + "\n";
+        std::size_t off = 0;
+        while (off < l.size()) {
+            const ssize_t w = write(g_blackbox_fd, l.data() + off, l.size() - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            off += static_cast<std::size_t>(w);
+        }
+        wrote = off == l.size() && fsync(g_blackbox_fd) == 0;
+    }
+    if (!wrote) {
+        pthread_mutex_lock(&g_mutex);
+        ++g_shared.blackbox_write_errors;
+        pthread_mutex_unlock(&g_mutex);
+        sp_log(true, "black-box write FAILED for incident #%llu",
+               static_cast<unsigned long long>(j.seq));
+    }
+}
+
+void capture_write(const std::string& line);  // drive capture section below
+
+void* writer_main(void*) {
+    const rt::SchedInfo me = rt::self_sched();
+    pthread_mutex_lock(&g_mutex);
+    g_shared.writer_sched = me;
+    pthread_mutex_unlock(&g_mutex);
+    std::fprintf(stderr, "outage_monitor: io_writer thread %s\n", rt::describe(me).c_str());
+    for (;;) {
+        pthread_mutex_lock(&g_wq_mutex);
+        while (g_wq.empty() && !g_wq_stop) {
+            pthread_cond_wait(&g_wq_cond, &g_wq_mutex);
+        }
+        if (g_wq.empty() && g_wq_stop) {
+            pthread_mutex_unlock(&g_wq_mutex);
+            break;
+        }
+        std::deque<WriteJob> batch;
+        batch.swap(g_wq);
+        pthread_mutex_unlock(&g_wq_mutex);
+        for (const WriteJob& j : batch) {
+            if (j.kind == WriteKind::kBlackbox) {
+                blackbox_write(j);
+            } else {
+                capture_write(j.line);
+            }
+        }
+    }
+    return nullptr;
+}
+
+void writer_stop(pthread_t th) {
+    pthread_mutex_lock(&g_wq_mutex);
+    g_wq_stop = true;
+    pthread_cond_signal(&g_wq_cond);
+    pthread_mutex_unlock(&g_wq_mutex);
+    pthread_join(th, nullptr);
+}
+
 void record_incident(const char* type, const std::string& detail_json, const TickInfo& t,
                      const std::string& dish_doc, bool dish_ok, const std::string& veh_doc,
                      bool veh_ok) {
@@ -394,28 +544,16 @@ void record_incident(const char* type, const std::string& detail_json, const Tic
     line += ",\"vehicle\":" + (veh_ok ? veh_doc : std::string("null"));
     line += "}";
 
-    bool wrote = false;
-    if (g_blackbox_fd >= 0) {
-        std::string l = line + "\n";
-        std::size_t off = 0;
-        while (off < l.size()) {
-            const ssize_t w = write(g_blackbox_fd, l.data() + off, l.size() - off);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) break;
-            off += static_cast<std::size_t>(w);
-        }
-        wrote = off == l.size() && fsync(g_blackbox_fd) == 0;
-    }
-
     pthread_mutex_lock(&g_mutex);
     g_shared.events.push_back(line);
     while (g_shared.events.size() > kMaxEvents) g_shared.events.pop_front();
-    if (!wrote) ++g_shared.blackbox_write_errors;
     pthread_mutex_unlock(&g_mutex);
 
-    sp_log(true, "INCIDENT #%llu %s %s tick=%llu%s", static_cast<unsigned long long>(seq), type,
-         detail_json.c_str(), static_cast<unsigned long long>(t.tick),
-         wrote ? "" : " (black-box write FAILED)");
+    // Append + fsync happen on the io_writer thread, off the real-time loop.
+    enqueue_write(WriteKind::kBlackbox, std::move(line), seq);
+
+    sp_log(true, "INCIDENT #%llu %s %s tick=%llu", static_cast<unsigned long long>(seq), type,
+         detail_json.c_str(), static_cast<unsigned long long>(t.tick));
 }
 
 std::string detail_num(const char* field, double value, double threshold) {
@@ -488,7 +626,13 @@ void detect(const TickInfo& t, const DishView& d, const VehicleView& v, const st
 
 // ------------------------------------------------------------------ drive capture
 
-int g_capture_fd = -1;
+// Written by the io_writer (rotation); read by the loop and HTTP threads.
+std::atomic<int> g_capture_fd{-1};
+// Guards the capture file + g_capture_committed between the io_writer and
+// GET /capture. The loop never takes it, so disk I/O can't block a tick.
+pthread_mutex_t g_capture_mutex = PTHREAD_MUTEX_INITIALIZER;
+std::uint64_t g_capture_committed = 0;  // bytes of whole lines in the current file
+std::uint64_t g_capture_written_lines = 0;
 
 void capture_open() {
     if (!g_cfg.capture_enabled) return;
@@ -501,6 +645,7 @@ void capture_open() {
     struct stat st;
     std::memset(&st, 0, sizeof(st));
     if (fstat(g_capture_fd, &st) == 0 && st.st_size > 0) {
+        g_capture_committed = static_cast<std::uint64_t>(st.st_size);
         pthread_mutex_lock(&g_mutex);
         g_shared.capture_bytes = static_cast<std::uint64_t>(st.st_size);
         pthread_mutex_unlock(&g_mutex);
@@ -526,36 +671,54 @@ void capture_tick(const TickInfo& t, bool dish_live, const std::string& dish_doc
     line += ",\"starlink\":" + (dish_live ? dish_doc : std::string("null"));
     line += ",\"vehicle\":" + (veh_live ? veh_doc : std::string("null"));
     line += "}\n";
+    enqueue_write(WriteKind::kCapture, std::move(line), t.tick);
+}
 
-    pthread_mutex_lock(&g_mutex);
+// io_writer thread: append one capture line, rotate at kCaptureMaxBytes.
+void capture_write(const std::string& line) {
+    std::uint64_t ok_lines = 0, errors = 0;
+    pthread_mutex_lock(&g_capture_mutex);
+    const int fd = g_capture_fd;
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_capture_mutex);
+        return;
+    }
     std::size_t off = 0;
     while (off < line.size()) {
-        const ssize_t w = write(g_capture_fd, line.data() + off, line.size() - off);
+        const ssize_t w = write(fd, line.data() + off, line.size() - off);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) break;
         off += static_cast<std::size_t>(w);
     }
     if (off == line.size()) {
-        g_shared.capture_bytes += off;
-        ++g_shared.capture_lines;
+        g_capture_committed += off;
+        ++g_capture_written_lines;
+        ok_lines = 1;
     } else {
-        ++g_shared.capture_errors;
+        ++errors;
         // Drop a partial line so the file stays valid JSONL.
-        if (off > 0 && ftruncate(g_capture_fd, static_cast<off_t>(g_shared.capture_bytes)) != 0) {
-            ++g_shared.capture_errors;
+        if (off > 0 && ftruncate(fd, static_cast<off_t>(g_capture_committed)) != 0) {
+            ++errors;
         }
     }
-    if (g_shared.capture_bytes >= kCaptureMaxBytes) {
-        close(g_capture_fd);
+    if (g_capture_committed >= kCaptureMaxBytes) {
+        close(fd);
         const std::string prev = g_cfg.capture_path + ".prev";
         if (rename(g_cfg.capture_path.c_str(), prev.c_str()) != 0) {
             unlink(g_cfg.capture_path.c_str());
         }
         g_capture_fd = open(g_cfg.capture_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-        g_shared.capture_bytes = 0;
-    } else if (g_shared.capture_lines % 8 == 0) {
-        fsync(g_capture_fd);
+        g_capture_committed = 0;
+    } else if (ok_lines != 0 && g_capture_written_lines % 8 == 0) {
+        fsync(fd);
     }
+    const std::uint64_t committed = g_capture_committed;
+    pthread_mutex_unlock(&g_capture_mutex);
+
+    pthread_mutex_lock(&g_mutex);
+    g_shared.capture_bytes = committed;
+    g_shared.capture_lines += ok_lines;
+    g_shared.capture_errors += errors;
     pthread_mutex_unlock(&g_mutex);
 }
 
@@ -772,7 +935,17 @@ std::string skew_json(const tmg::Stats& st, const char* basis, bool has_last, do
     return o;
 }
 
+std::string us_stats_json(const tmg::Stats& st) {
+    if (st.count == 0) {
+        return "{\"samples\":0,\"p50_us\":null,\"p95_us\":null,\"p99_us\":null,\"max_us\":null}";
+    }
+    return "{\"samples\":" + js::num_u64(st.count) + ",\"p50_us\":" + js::num(st.p50_us) +
+           ",\"p95_us\":" + js::num(st.p95_us) + ",\"p99_us\":" + js::num(st.p99_us) +
+           ",\"max_us\":" + js::num(st.max_us) + "}";
+}
+
 std::string metrics_json() {
+    const std::size_t wq_depth = write_queue_depth();
     pthread_mutex_lock(&g_mutex);
     const tmg::Stats j = stats_of(g_shared.jitter_us);
     const tmg::Stats l = stats_of(g_shared.loop_us);
@@ -809,6 +982,17 @@ std::string metrics_json() {
     o += s.sched_policy == SCHED_FIFO ? "\"SCHED_FIFO\"" : (s.sched_policy == SCHED_RR ? "\"SCHED_RR\"" : "\"other\"");
     o += ",\"sched_priority\":" + std::to_string(s.sched_prio);
     o += ",\"chid\":" + std::to_string(s.chid);
+    o += ",\"threads\":[" + rt::sched_json("rt_loop", s.loop_sched) + "," +
+         rt::sched_json("io_writer", s.writer_sched) + "," + rt::sched_json("http", s.http_sched) + "]";
+    o += ",\"write_queue\":{\"depth\":" + js::num_u64(wq_depth) +
+         ",\"peak\":" + js::num_u64(s.write_queue_peak) +
+         ",\"max\":" + js::num_u64(kWriteQueueMax) +
+         ",\"dropped\":" + js::num_u64(s.write_queue_dropped) + "}";
+    o += ",\"data_ready\":{\"name\":";
+    o += s.name_attached ? std::string("\"") + starpulse::ipc::kMonitorName + "\"" : std::string("null");
+    o += ",\"pulses\":" + js::num_u64(s.data_ready_pulses);
+    o += ",\"handoff\":" + us_stats_json(stats_of(s.handoff_us));
+    o += ",\"dish_sample_age_at_tick\":" + us_stats_json(stats_of(s.sample_age_us)) + "}";
     o += ",\"cycles_per_sec\":" + js::num_u64(tmg::cycles_per_sec());
     o += ",\"uptime_s\":" + js::num(static_cast<double>(mono_ns() - g_start_mono_ns) / 1e9);
     // Time gap between the GPS fix and the dish sample read on the same 250 ms tick.
@@ -878,17 +1062,17 @@ void respond(int fd, int code, const char* reason, const std::string& body, bool
 void respond_capture(int fd, bool head) {
     int rfd = -1;
     std::uint64_t size = 0;
-    pthread_mutex_lock(&g_mutex);  // capture_tick() rotates under this lock
+    pthread_mutex_lock(&g_capture_mutex);  // capture_write() rotates under this lock
     if (g_cfg.capture_enabled) {
         rfd = open(g_cfg.capture_path.c_str(), O_RDONLY);
-        size = g_shared.capture_bytes;
+        size = g_capture_committed;
         struct stat st;
         std::memset(&st, 0, sizeof(st));
         if (rfd >= 0 && fstat(rfd, &st) == 0 && static_cast<std::uint64_t>(st.st_size) < size) {
             size = static_cast<std::uint64_t>(st.st_size);
         }
     }
-    pthread_mutex_unlock(&g_mutex);
+    pthread_mutex_unlock(&g_capture_mutex);
     if (rfd < 0 || size == 0) {
         if (rfd >= 0) close(rfd);
         respond(fd, 404, "Not Found",
@@ -1060,6 +1244,10 @@ void* http_conn_main(void* arg) {
 int g_listen_fd = -1;
 
 void* http_main(void*) {
+    const rt::SchedInfo me = rt::self_sched();
+    pthread_mutex_lock(&g_mutex);
+    g_shared.http_sched = me;
+    pthread_mutex_unlock(&g_mutex);
     for (;;) {
         const int c = accept(g_listen_fd, nullptr, nullptr);
         if (c < 0) {
@@ -1107,6 +1295,7 @@ void usage(const char* argv0) {
                  "usage: %s [--http-port <port>] [--log <path>] [--period-ms <ms>] [--prio <n>]\n"
                  "          [--starlink <path>] [--vehicle <path>] [--shock-g <g>]\n"
                  "          [--shock-min-mph <mph>] [--ticks <n>] [--capture <path>] [--no-capture]\n"
+                 "          [--reports <path>] [--writer-prio <n>]\n"
                  "  --http-port      HTTP bridge port (default 9202)\n"
                  "  --log            black-box JSONL path (default /tmp/starpulse_blackbox.jsonl)\n"
                  "  --period-ms      timer pulse period (default 250)\n"
@@ -1118,7 +1307,8 @@ void usage(const char* argv0) {
                  "  --ticks          exit after n ticks (default 0 = run forever)\n"
                  "  --capture        live drive-capture JSONL path (default /tmp/starpulse_drive_capture.jsonl)\n"
                  "  --no-capture     disable the drive capture and GET /capture\n"
-                 "  --reports        Drive Reports JSON-lines file (default /tmp/starpulse_drive_reports.jsonl)\n",
+                 "  --reports        Drive Reports JSON-lines file (default /tmp/starpulse_drive_reports.jsonl)\n"
+                 "  --writer-prio    SCHED_FIFO priority of the disk writer thread (default 12, 0 = default)\n",
                  argv0);
 }
 
@@ -1178,6 +1368,9 @@ bool parse_args(int argc, char** argv, Config& cfg) {
         } else if (a == "--prio") {
             if (!as_long(need("--prio"), 1, 255, x)) return false;
             cfg.prio = static_cast<int>(x);
+        } else if (a == "--writer-prio") {
+            if (!as_long(need("--writer-prio"), 0, 255, x)) return false;
+            cfg.writer_prio = static_cast<int>(x);
         } else if (a == "--starlink") {
             const char* v = need("--starlink");
             if (v == nullptr) return false;
@@ -1213,6 +1406,9 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     g_start_mono_ns = mono_ns();
+    rt::init_pi_mutex(&g_mutex);
+    rt::init_pi_mutex(&g_wq_mutex);
+    rt::init_pi_mutex(&g_capture_mutex);
     slog_init();
 
     g_blackbox_fd = open(g_cfg.log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -1229,29 +1425,52 @@ int main(int argc, char** argv) {
     g_shared.jitter_us.reserve(kStatsWindow);
     g_shared.loop_us.reserve(kStatsWindow);
 
-    // HTTP bridge first, so it keeps the default priority instead of
-    // inheriting the real-time loop's SCHED_FIFO priority.
+    // io_writer: background disk band (SCHED_FIFO --writer-prio, default 12),
+    // created explicitly so it never inherits the loop's priority.
+    pthread_t writer{};
+    if (rt::create_thread(&writer, "om_io_writer", writer_main, nullptr, SCHED_FIFO,
+                          g_cfg.writer_prio, false, "outage_monitor") != EOK) {
+        std::fprintf(stderr, "outage_monitor: pthread_create(io_writer) failed\n");
+        return EXIT_FAILURE;
+    }
+
+    // HTTP bridge before the priority bump, so it keeps the default priority
+    // instead of inheriting the real-time loop's SCHED_FIFO priority.
     g_listen_fd = open_http(g_cfg.http_port);
     if (g_listen_fd < 0) return EXIT_FAILURE;
     pthread_t http{};
-    if (pthread_create(&http, nullptr, http_main, nullptr) != EOK) {
+    if (rt::create_thread(&http, "om_http", http_main, nullptr, SCHED_OTHER, 0, false,
+                          "outage_monitor") != EOK) {
         std::fprintf(stderr, "outage_monitor: pthread_create(http) failed\n");
         return EXIT_FAILURE;
     }
 
-    // Real-time loop thread = main thread: SCHED_FIFO at --prio.
-    sched_param sp{};
-    sp.sched_priority = g_cfg.prio;
-    const int src = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    // Real-time loop thread = main thread: SCHED_FIFO at --prio, set with the
+    // QNX-native SchedSet() and read back with SchedGet().
+    pthread_setname_np(pthread_self(), "om_rt_loop");
+    const int src = rt::set_self(SCHED_FIFO, g_cfg.prio);
     if (src != EOK) {
         sp_log(true, "SCHED_FIFO priority %d not granted (%s); run as root for real-time",
              g_cfg.prio, std::strerror(src));
     }
-    int policy = -1;
-    sched_param cur{};
-    pthread_getschedparam(pthread_self(), &policy, &cur);
+    const rt::SchedInfo loop_sched = rt::self_sched();
+    const int policy = loop_sched.policy;
+    const int cur_prio = loop_sched.priority;
 
-    const int chid = ChannelCreate(0);
+    // Register the pulse channel by name so starlink_rm can name_open() it
+    // and send data-ready pulses. name_attach() creates the channel; if it
+    // fails (e.g. no permission for /dev/name/local) fall back to a plain
+    // ChannelCreate(0): the 250 ms timer loop works the same either way.
+    // Neither channel uses _NTO_CHF_FIXED_PRIORITY.
+    name_attach_t* named = name_attach(nullptr, starpulse::ipc::kMonitorName, 0);
+    int chid = -1;
+    if (named != nullptr) {
+        chid = named->chid;
+    } else {
+        sp_log(true, "name_attach(\"%s\") failed (%s); data-ready pulses off, timer only",
+               starpulse::ipc::kMonitorName, std::strerror(errno));
+        chid = ChannelCreate(0);
+    }
     if (chid == -1) {
         std::fprintf(stderr, "outage_monitor: ChannelCreate failed: %s\n", std::strerror(errno));
         return EXIT_FAILURE;
@@ -1281,25 +1500,68 @@ int main(int argc, char** argv) {
 
     pthread_mutex_lock(&g_mutex);
     g_shared.sched_policy = policy;
-    g_shared.sched_prio = cur.sched_priority;
+    g_shared.sched_prio = cur_prio;
+    g_shared.loop_sched = loop_sched;
     g_shared.chid = chid;
+    g_shared.name_attached = named != nullptr;
     pthread_mutex_unlock(&g_mutex);
 
     sp_log(false, "running: pulse every %ld ms on chid %d (%s prio %d), HTTP 0.0.0.0:%u, black box %s",
-         g_cfg.period_ms, chid, policy == SCHED_FIFO ? "SCHED_FIFO" : "non-FIFO", cur.sched_priority,
+         g_cfg.period_ms, chid, policy == SCHED_FIFO ? "SCHED_FIFO" : "non-FIFO", cur_prio,
          static_cast<unsigned>(g_cfg.http_port), g_cfg.log_path.c_str());
+    sp_log(false, "rt_loop thread %s; data-ready pulses %s",
+           rt::describe(loop_sched).c_str(),
+           named != nullptr ? "on (name \"starpulse_monitor\")" : "off");
     std::fflush(stdout);
 
     const double period_us = static_cast<double>(g_cfg.period_ms) * 1000.0;
     std::uint64_t prev_cycles = 0;
     std::uint64_t tick = 0;
-    for (;;) {
+    // Receive buffer: a pulse, or the header of a message (name_open()
+    // sends _IO_CONNECT to a name_attach()ed channel and expects a reply).
+    union LoopMsg {
         struct _pulse pulse;
-        std::memset(&pulse, 0, sizeof(pulse));
-        if (MsgReceivePulse(chid, &pulse, sizeof(pulse), nullptr) == -1) {
+        std::uint16_t type;
+        char raw[64];
+    };
+    for (;;) {
+        LoopMsg msg;
+        std::memset(&msg, 0, sizeof(msg));
+        const rcvid_t rcvid = MsgReceive(chid, &msg, sizeof(msg), nullptr);
+        if (rcvid == -1) {
             if (errno == EINTR) continue;
-            std::fprintf(stderr, "outage_monitor: MsgReceivePulse failed: %s\n", std::strerror(errno));
+            std::fprintf(stderr, "outage_monitor: MsgReceive failed: %s\n", std::strerror(errno));
             return EXIT_FAILURE;
+        }
+        if (rcvid > 0) {
+            // A message, not a pulse: accept name_open() connects, refuse anything else.
+            if (msg.type == _IO_CONNECT) {
+                MsgReply(rcvid, EOK, nullptr, 0);
+            } else {
+                MsgError(rcvid, ENOSYS);
+            }
+            continue;
+        }
+        const struct _pulse& pulse = msg.pulse;
+        if (pulse.code == _PULSE_CODE_DISCONNECT) {
+            ConnectDetach(pulse.scoid);  // a name_open() client went away
+            continue;
+        }
+        if (pulse.code == starpulse::ipc::kPulseDishSampleReady) {
+            // Hand-off latency: sender put the low 32 bits of its ClockCycles()
+            // in the pulse value (same CPU counter on this machine).
+            const std::uint32_t sent = static_cast<std::uint32_t>(pulse.value.sival_int);
+            const std::uint32_t now32 = static_cast<std::uint32_t>(ClockCycles());
+            const std::uint32_t d = now32 - sent;
+            const std::uint64_t now_mono = mono_ns();
+            pthread_mutex_lock(&g_mutex);
+            ++g_shared.data_ready_pulses;
+            g_shared.last_data_ready_mono = now_mono;
+            if (d < tmg::cycles_per_sec()) {
+                ring_push(g_shared.handoff_us, g_shared.handoff_next, tmg::cycles_to_us(d));
+            }
+            pthread_mutex_unlock(&g_mutex);
+            continue;
         }
         if (pulse.code != pulse_code) continue;
 
@@ -1363,17 +1625,26 @@ int main(int argc, char** argv) {
         pthread_mutex_lock(&g_mutex);
         g_shared.tick_count = t.tick;
         g_shared.pulses_missed += missed;
+        if (g_shared.last_data_ready_mono != 0 && t.mono >= g_shared.last_data_ready_mono) {
+            ring_push(g_shared.sample_age_us, g_shared.sample_age_next,
+                      static_cast<double>(t.mono - g_shared.last_data_ready_mono) / 1000.0);
+        }
         if (t.jitter_us >= 0) ring_push(g_shared.jitter_us, g_shared.jitter_next, t.jitter_us);
         ring_push(g_shared.loop_us, g_shared.loop_next, loop_us);
         pthread_mutex_unlock(&g_mutex);
 
         if (g_cfg.ticks != 0 && t.tick >= g_cfg.ticks) {
+            writer_stop(writer);  // drain queued black-box / capture lines first
             std::fputs(metrics_json().c_str(), stdout);
             std::fputc('\n', stdout);
             std::fflush(stdout);
             timer_delete(timer_id);
             ConnectDetach(coid);
-            ChannelDestroy(chid);
+            if (named != nullptr) {
+                name_detach(named, 0);
+            } else {
+                ChannelDestroy(chid);
+            }
             if (g_blackbox_fd >= 0) close(g_blackbox_fd);
             if (g_capture_fd >= 0) close(g_capture_fd);
             return EXIT_SUCCESS;
