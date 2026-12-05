@@ -105,7 +105,7 @@ ssh -c aes128-ctr -o MACs=hmac-sha2-256 root@192.168.56.101
 
 Those flags are the `Makefile`'s `SSH_OPTS`. Use `-o MACs=hmac-sha2-256`, not `-m hmac-sha2-256` — Windows `scp` rejects `-m`. If you log in as `qnxuser` instead, prefix privileged commands with `on -u root` (needed to `resmgr_attach` and to run `SCHED_FIFO`).
 
-### 3. Cross-compile the four binaries
+### 3. Cross-compile the binaries
 
 From the repository, with the SDP environment still loaded:
 
@@ -119,13 +119,14 @@ That is the whole build. The `Makefile` expands to `q++ -Vgcc_ntox86_64 -std=gnu
 | Binary | Role |
 | --- | --- |
 | `bin/jitter_bench` | `SCHED_FIFO` IPC + wakeup-jitter benchmark |
+| `bin/rt_path_bench` | Static benchmark of the real-time path (Step 4b) |
 | `bin/starlink_rm` | Resource manager for `/dev/starlink` (links `-lsocket`) |
 | `bin/vehicle_rm` | Resource manager for `/dev/vehicle` (links `-lsocket`) |
 | `bin/outage_monitor` | Real-time detector, black box, HTTP bridge (links `-lsocket -lslog2`) |
 
 We use `-std=gnu++17 -D_QNX_SOURCE` (not a bare `-std=c++17`) so POSIX/QNX clock APIs such as `clock_nanosleep` and `ClockCycles` are visible under C++17. To drop the `slogger2` dependency, build with `make SLOG2=0` (defines `STARPULSE_NO_SLOG2`; stderr logging only).
 
-Deploy all four to the VM:
+Deploy them to the VM:
 
 ```bat
 make deploy QNX_IP=192.168.56.101
@@ -135,7 +136,7 @@ Which is:
 
 ```bat
 ssh -c aes128-ctr -o MACs=hmac-sha2-256 root@192.168.56.101 "mkdir -p /tmp/starpulse"
-scp -c aes128-ctr -o MACs=hmac-sha2-256 bin/starlink_rm bin/jitter_bench bin/vehicle_rm bin/outage_monitor root@192.168.56.101:/tmp/starpulse/
+scp -c aes128-ctr -o MACs=hmac-sha2-256 bin/starlink_rm bin/jitter_bench bin/vehicle_rm bin/outage_monitor bin/rt_path_bench root@192.168.56.101:/tmp/starpulse/
 ```
 
 ---
@@ -282,11 +283,11 @@ This is the real-time core. `outage_monitor` does not spin or sleep in a `while`
 From `src/outage_monitor/main.cpp`:
 
 1. The HTTP thread is created **first**, so it keeps the default priority and does not inherit the real-time policy.
-2. The main thread calls `pthread_setschedparam(pthread_self(), SCHED_FIFO, ...)` at `--prio` (default 18). Without root, this warning is printed and the loop still runs — just not as FIFO.
-3. `ChannelCreate(0)` then `ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0)`.
+2. The main thread calls the QNX-native `SchedSet(0, 0, SCHED_FIFO, ...)` at `--prio` (default 18) and reads the result back with `SchedGet()`. Without root, a warning is printed and the loop still runs, just not as FIFO. A disk-writer thread (`SCHED_FIFO` 12, `--writer-prio`) is created before this, so black-box and capture writes never run on the loop.
+3. `name_attach(nullptr, "starpulse_monitor", 0)` creates the channel and names it, so `starlink_rm` can send data-ready pulses. If that fails, the monitor falls back to `ChannelCreate(0)`. Then `ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0)`.
 4. `SIGEV_PULSE_INIT(&ev, coid, prio, starpulse::ipc::kPulseHeartbeat, 0)` — pulse code `_PULSE_CODE_MINAVAIL + 2`.
 5. `timer_create(CLOCK_MONOTONIC, &ev, &timer_id)` and `timer_settime` with a 250 ms interval (`--period-ms`).
-6. The loop blocks in `MsgReceivePulse()`. On each heartbeat it stamps `ClockCycles()`, `open`/`read`/`close`s `/dev/starlink` and `/dev/vehicle` (each read is an `_IO_READ` `MsgSend` to the resource manager), records tick jitter (`|interval − 250 ms|`) and loop latency, then runs incident detection.
+6. The loop blocks in `MsgReceive()`. It replies `EOK` to `name_open()`'s `_IO_CONNECT`, records the data-ready pulses' hand-off latency, and runs a tick only on the timer pulse. On each heartbeat it stamps `ClockCycles()`, `open`/`read`/`close`s `/dev/starlink` and `/dev/vehicle` (each read is an `_IO_READ` `MsgSend` to the resource manager), records tick jitter (`|interval − 250 ms|`) and loop latency, then runs incident detection.
 
 Incidents are **edge-triggered**: each fires once per occurrence and re-arms when the condition clears.
 
@@ -298,7 +299,7 @@ Incidents are **edge-triggered**: each fires once per occurrence and re-arms whe
 | `LATENCY_SPIKE` | `pop_ping_latency_ms >= 150` |
 | `ROAD_SHOCK_GFORCE` | Pixel `accel_g`, or its 1 s peak, `>= 1.65` while `speed_mph >= 3` (`--shock-g`, `--shock-min-mph`; `0` = any speed) |
 
-Each incident becomes one JSONL line that is appended and `fsync`'d to **`/tmp/starpulse_blackbox.jsonl`**. The line holds `event`, `detail`, `unix_ms`, `qnx_mono_ns`, `tick`, `tick_clock_cycles`, `tick_interval_us`, `tick_jitter_us`, `device_read_us`, and the full `starlink` and `vehicle` documents exactly as read. The latest 50 incidents stay in memory. Each one is also logged to `slogger2` (`slog2_register` / `slog2c`, buffer set name `starpulse_outage_monitor`):
+Each incident becomes one JSONL line that the io_writer thread appends and `fsync`s to **`/tmp/starpulse_blackbox.jsonl`**. The line holds `event`, `detail`, `unix_ms`, `qnx_mono_ns`, `tick`, `tick_clock_cycles`, `tick_interval_us`, `tick_jitter_us`, `device_read_us`, and the full `starlink` and `vehicle` documents exactly as read. The latest 50 incidents stay in memory. Each one is also logged to `slogger2` (`slog2_register` / `slog2c`, buffer set name `starpulse_outage_monitor`):
 
 ```sh
 slog2info -b starpulse_outage_monitor
@@ -321,7 +322,7 @@ cd /tmp/starpulse
 
 You should see a log line similar to: pulse every 250 ms, `SCHED_FIFO` prio 18, HTTP `0.0.0.0:9202`, black box `/tmp/starpulse_blackbox.jsonl`.
 
-Flags: `--http-port` (default `9202`), `--log` (default `/tmp/starpulse_blackbox.jsonl`), `--period-ms` (default `250`), `--prio` (default `18`), `--starlink` / `--vehicle` (document paths), `--shock-g` (`1.65`), `--shock-min-mph` (`3`), `--ticks <n>` (exit after *n* ticks and print `/metrics` JSON — useful as a smoke test), `--capture`, `--no-capture`.
+Flags: `--http-port` (default `9202`), `--log` (default `/tmp/starpulse_blackbox.jsonl`), `--period-ms` (default `250`), `--prio` (default `18`), `--starlink` / `--vehicle` (document paths), `--shock-g` (`1.65`), `--shock-min-mph` (`3`), `--ticks <n>` (exit after *n* ticks and print `/metrics` JSON — useful as a smoke test), `--capture`, `--no-capture`, `--writer-prio` (default `12`, `0` = default scheduling).
 
 ### HTTP bridge (`:9202`, CORS `*`)
 
@@ -331,12 +332,68 @@ Flags: `--http-port` (default `9202`), `--log` (default `/tmp/starpulse_blackbox
 | `GET /vehicle` | Latest `/dev/vehicle` document |
 | `GET /events` | JSON array of real black-box incidents (latest 50) |
 | `POST /reports`, `GET /reports` | **Drive Reports.** The Android app POSTs one compact JSON summary (≤ 64 KiB: session id, date, start/stop ET, distance, connected %, drop count, ping p50/p95, downsampled route and worst-section points, findings, next-drive checks, where-to-test-next) when someone taps **Generate Report**; nothing is added during a drive. `outage_monitor` validates and bounds it, replaces a row with the same session id, keeps the newest 50 in memory and appends to a JSON-lines file (`--reports <path>`, default `/tmp/starpulse_drive_reports.jsonl`, which may not survive a reboot on QNX tmpfs, so pass a persistent path to keep reports). `GET /reports` returns the list as a JSON array, oldest first. `201` on add, `400` invalid, `413` too large |
-| `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, link flags, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority`, `gps_dish_skew{}` / `vehicle_rx_dish_skew{}` (GPS-fix-to-dish-sample gap on the same tick, ms) |
+| `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, link flags, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority`, `threads[]`, `write_queue{}`, `data_ready{}`, `gps_dish_skew{}` / `vehicle_rx_dish_skew{}` (GPS-fix-to-dish-sample gap on the same tick, ms) |
 | `GET /health` | `{"ok":true,"service":"starpulse_outage_monitor"}` |
 | `GET /`, `GET /index.html` | Embedded Mission Control HUD (`text/html`, from `dashboard/index.html` via `src/outage_monitor/dashboard_html.hpp`) |
 | `GET /capture` | Drive-capture JSONL (`application/x-ndjson`). `404` until the first live tick |
 
 If a resource manager isn't running, its endpoint returns an explicit `{"connected":false,"status":"starlink_rm_unavailable",...}` or `vehicle_rm_unavailable` — again, not fake telemetry. After editing `dashboard/index.html`, run `python3 scripts/embed_dashboard.py` (and `--check` to verify) before `make`.
+
+---
+
+## Step 4b — Real-time priority bands and `rt_path_bench`
+
+The 250 ms loop is only as good as the threads feeding it. StarPulse gives every thread on the telemetry path an explicit QNX priority band. Stamping and detection run as `SCHED_FIFO` above everything else; reporting runs in the background.
+
+### Real-time priority bands
+
+| Band | Thread (binary) | Policy / priority | Flag | Why |
+| --- | --- | --- | --- | --- |
+| Highest | UDP ingest (`vehicle_rm`) | `SCHED_FIFO` 20 | `--prio` | Each Pixel GPS/speed datagram is stamped with `ClockCycles()` / `CLOCK_MONOTONIC` the moment `recvfrom()` returns |
+| | Dish poller (`starlink_rm`) | `SCHED_FIFO` 19 | `--prio` | 500 ms absolute-deadline `clock_nanosleep`, short socket timeouts; after each fresh sample it sends a data-ready pulse (`MsgSendPulse`) to `outage_monitor` |
+| | Detector loop (`outage_monitor` main thread) | `SCHED_FIFO` 18 | `--prio` | 250 ms timer pulse (`timer_create` + `SIGEV_PULSE`), reads both devices, edge-triggered incidents |
+| Inherited | `/dev/starlink` and `/dev/vehicle` dispatch threads | created at default 10, run at the caller's priority | — | Channels are created without `_NTO_CHF_FIXED_PRIORITY`, so QNX runs each `read()` at the reader's priority (18 for the monitor) |
+| Background | Disk writer (`outage_monitor` io_writer) | `SCHED_FIFO` 12 | `--writer-prio` | Black-box append + `fsync` and drive capture, fed by a bounded 256-line queue so disk I/O can't hold up a 250 ms tick |
+| Background | HTTP bridge, `vehicle_rm --mirror`, Drive Report storage | default 10 | — | Dashboard and app traffic never preempt telemetry |
+
+How it's implemented (all in [`src/common/rt_sched.hpp`](../src/common/rt_sched.hpp)):
+
+- Threads are created with `pthread_attr_setinheritsched(PTHREAD_EXPLICIT_SCHED)` + `pthread_attr_setschedpolicy` / `setschedparam`. The monitor's own loop thread uses the QNX-native `SchedSet(0, 0, SCHED_FIFO, ...)`, and every thread reports what it actually got with `SchedGet()` (including `sched_curpriority`, the priority it runs at right now).
+- Locks shared between bands (`g_json_mutex`, `g_mutex`, the writer queue) are initialised as `PTHREAD_PRIO_INHERIT` mutexes, so a low-priority holder is boosted instead of stalling a real-time waiter.
+- Pulses vs messages: one-way, non-blocking notifications are pulses (the 250 ms timer and the dish data-ready signal, code `kPulseDishSampleReady`). Synchronous snapshot fetches are messages (`read()` of `/dev/starlink` and `/dev/vehicle` is a `MsgSend`), and messages are what carry the caller's priority to the server.
+- `outage_monitor` registers its channel with `name_attach("starpulse_monitor")`; `starlink_rm` finds it with `name_open()`. If either side is missing, nothing fails: the poller retries every 5 s and the monitor keeps its 250 ms timer.
+- If a priority isn't granted (not root), the binary logs it and keeps running at the default priority.
+- Priority `0` for any `--prio` / `--writer-prio` flag means "don't ask for real-time".
+
+Every binary prints the policy and priority of each thread at startup. `GET /metrics` on `outage_monitor` adds `threads` (policy and priority of `rt_loop`, `io_writer` and `http`), `write_queue` (depth, peak, dropped), and `data_ready` (pulse count, poller-to-monitor hand-off latency, and how old the dish sample is at each tick). On QNX, `pidin -p starlink_rm`, `pidin -p vehicle_rm` and `pidin -p outage_monitor` show each thread's priority (`f` = FIFO).
+
+### Static benchmark: `rt_path_bench`
+
+[`src/bench/rt_path_bench.cpp`](../src/bench/rt_path_bench.cpp) measures the highest-priority path with the car parked. No dish or phone is needed:
+
+1. Timer-pulse wake-up at `SCHED_FIFO` 18 with the real 250 ms period (about 10 s), then a 1 ms period for statistics.
+2. Pulse hand-off from `SCHED_FIFO` 19 to 18, which is the poller's data-ready path.
+3. `MsgSend`/`MsgReply` round trip to a server thread created at priority 10, plus the priority that server actually ran at while serving. That shows client-driven priority inheritance.
+4. `open`/`read`/`close` of `/dev/starlink` and `/dev/vehicle`, exactly like the monitor's tick. These rows are skipped if the resource managers aren't running.
+5. The same 1 ms wake-up while N busy `SCHED_OTHER` threads at priority 10 load every CPU. It runs first with the measuring thread at `SCHED_OTHER` 10 (baseline), then at `SCHED_FIFO` 18.
+
+Each row prints min / avg / p50 / p99 / p99.9 / max in microseconds and missed deadlines (whole periods with no wake-up). `--json` prints the same as one JSON object. `make` builds it, and `make deploy` and `StartStarPulse.bat` copy it to `/tmp/starpulse`. In the QNX shell, as root, with the services running so the `/dev` rows are filled in:
+
+```sh
+cd /tmp/starpulse
+./rt_path_bench --samples 2000
+./rt_path_bench --samples 2000 --json > /tmp/rt_path_bench.json   # optional machine-readable copy
+```
+
+Other flags: `--slow-samples 40` (250 ms samples), `--period-us 1000`, `--load-threads <n>` (default = CPUs), `--skip-slow`, `--skip-load`, `--dev-samples 500`. The whole default run takes about 25 seconds. The load phase deliberately saturates the VM's CPUs at priority 10 for about 4 seconds, so the shell may feel sluggish during that part.
+
+**Be honest about what this shows.** QNX here runs inside a VirtualBox VM on a Windows laptop, and Windows schedules the VM. The bands order work *inside* QNX, and the numbers are QNX-in-VM numbers. They are not a hard real-time guarantee for the laptop. A latency floor near the kernel tick (printed as `ClockPeriod`) is timer granularity, not scheduling delay.
+
+**Measured output (QNX 8.0 VM):** _not yet recorded. Paste the table from `./rt_path_bench --samples 2000` here, with the date and the VM's CPU count._
+
+```text
+(placeholder for Kevin's measured rt_path_bench output)
+```
 
 ---
 
@@ -422,8 +479,10 @@ A quick-reference for judges and learners. These are Neutrino APIs — not a POS
 | Resource manager: `/dev/starlink` | `dispatch_create`, `iofunc_func_init`, `iofunc_attr_init`, `resmgr_attach`, `dispatch_context_alloc`, `dispatch_block`, `dispatch_handler`, custom `io_read` + `MsgReply` + `_RESMGR_NOREPLY` | `src/starlink_rm/main.cpp` L274, L284, L290, L293, L241 |
 | Resource manager: `/dev/vehicle` | Same attach pattern on `/dev/vehicle`, plus a UDP ingest thread | `src/vehicle_rm/main.cpp` L561, L566, L571, L575, L505 |
 | Native IPC | `ChannelCreate`, `ConnectAttach(..., _NTO_SIDE_CHANNEL, ...)`, `MsgSend`, `MsgReceive`, `MsgReply`, `ConnectDetach`, `ChannelDestroy`; custom types above `_IO_MAX` | `src/bench/jitter_bench.cpp` L144, L151, L74, L92, L219; types in `src/common/ipc_protocol.hpp` L19–L25 |
-| Real-time scheduling | `SCHED_FIFO`, `PTHREAD_EXPLICIT_SCHED`, `pthread_setschedparam` (not `sched_setscheduler` — this codebase uses the pthread form) | `src/bench/jitter_bench.cpp` L33, L54, L164–L165; `src/outage_monitor/main.cpp` L927 |
-| Timer pulses | `SIGEV_PULSE_INIT`, `timer_create(CLOCK_MONOTONIC)`, `timer_settime`, `MsgReceivePulse`; pulse codes from `_PULSE_CODE_MINAVAIL` (`kPulseHeartbeat`) | `src/outage_monitor/main.cpp` L936–L959, L981; `src/common/ipc_protocol.hpp` L28–L33 |
+| Real-time scheduling | `SCHED_FIFO`, `PTHREAD_EXPLICIT_SCHED`, `pthread_setschedparam` (in `jitter_bench`); QNX-native `SchedSet()` / `SchedGet()` (`sched_curpriority`) and explicit-sched thread creation for the 20 / 19 / 18 / 12 / 10 bands | `src/bench/jitter_bench.cpp`; `src/common/rt_sched.hpp` (`set_self`, `self_sched`, `create_thread`); `src/vehicle_rm/main.cpp` (`udp_main`), `src/starlink_rm/main.cpp` (`poller_main`), `src/outage_monitor/main.cpp` (`main`, `writer_main`) |
+| Priority inheritance | `PTHREAD_PRIO_INHERIT` mutexes; channels without `_NTO_CHF_FIXED_PRIORITY` (client-driven inheritance for `/dev/starlink` and `/dev/vehicle`) | `src/common/rt_sched.hpp` (`init_pi_mutex`); `src/bench/rt_path_bench.cpp` (`rtt_server` measures it) |
+| Named channel + pulses | `name_attach`, `name_open`, `MsgSendPulse` (`kPulseDishSampleReady`), `MsgReceive` + `_IO_CONNECT` reply, `_PULSE_CODE_DISCONNECT`, `TimerTimeout` | `src/outage_monitor/main.cpp` (`main` loop), `src/starlink_rm/main.cpp` (`notify_monitor`), `src/common/ipc_protocol.hpp`, `src/bench/rt_path_bench.cpp` |
+| Timer pulses | `SIGEV_PULSE_INIT`, `timer_create(CLOCK_MONOTONIC)`, `timer_settime`, `MsgReceive` / `MsgReceivePulse`, `ClockPeriod`; pulse codes from `_PULSE_CODE_MINAVAIL` (`kPulseHeartbeat`, `kPulseDishSampleReady`) | `src/outage_monitor/main.cpp` (`main`); `src/bench/rt_path_bench.cpp` (`timer_pulse_test`); `src/common/ipc_protocol.hpp` |
 | System logging | `slog2_register`, `slog2c` (link `-lslog2`) | `src/outage_monitor/main.cpp` L122–L130, L150 |
 | io-sock networking | `getaddrinfo`, non-blocking `connect` + `poll`, `TCP_NODELAY`, hand-written HTTP/2 + HPACK + gRPC / protobuf (link `-lsocket`) | `src/starlink_rm/starlink_grpc.cpp`, `src/starlink_rm/proto_wire.hpp` |
 
