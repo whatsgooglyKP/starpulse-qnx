@@ -77,6 +77,8 @@ import com.starpulse.qnx.network.StarlinkSnapshot
 import com.starpulse.qnx.sensors.VehicleSnapshot
 import com.starpulse.qnx.sensors.VehicleTelemetryStreamer
 import com.starpulse.qnx.ui.theme.HudColors
+import com.starpulse.qnx.ui.theme.StarPulseTheme
+import androidx.compose.ui.tooling.preview.Preview
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -166,9 +168,9 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 onToggle = onToggle,
             )
         }
+        item { PhoneReadoutsCard(streaming, vehicle) }
+        item { DishMetricsCard(streaming, starlink) }
         item { DriveLogCard(incidents) }
-        item { TelemetryCard(streaming, starlink, vehicle) }
-        item { SpeedometerCard(vehicle) }
         item { RouteTrailCard(trail = route, vehicle = vehicle, incidents = incidents, onClear = vm::clearRoute) }
         item { VehicleCard(streaming, vehicle) }
         item {
@@ -387,9 +389,50 @@ private fun SettingsBar(
 // ---------------------------------------------------------------- telemetry
 
 @Composable
-private fun TelemetryCard(streaming: Boolean, s: StarlinkSnapshot, v: VehicleSnapshot) {
+private fun PhoneReadoutsCard(streaming: Boolean, v: VehicleSnapshot) {
+    HudCard(title = "From your Pixel") {
+        Text(
+            "GPS speed and IMU G-force from this phone — not from the Starlink dish.",
+            color = HudColors.TextMuted,
+            fontSize = 12.sp,
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            LargeReadout(
+                label = "Speed",
+                value = if (streaming && v.hasFix) fmt(v.speedMph, "%.1f") else DASH,
+                unit = when {
+                    streaming && !v.hasFix -> "Acquiring GPS fix…"
+                    else -> "mph"
+                },
+                modifier = Modifier.weight(1f),
+            )
+            LargeReadout(
+                label = "G-Force",
+                value = if (streaming) fmt(v.gForce, "%.2f") else DASH,
+                unit = "g",
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        CamrySpeedometer(
+            speedMps = v.speedMps,
+            bearingDeg = v.bearingDeg,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+    }
+}
+
+@Composable
+private fun DishMetricsCard(streaming: Boolean, s: StarlinkSnapshot) {
     val live = streaming && s.connected
-    HudCard(title = "Live Telemetry") {
+    HudCard(title = "Starlink Mini dish") {
+        Text(
+            "Dish metrics relayed by QNX /dev/starlink (QNX runs in a VM on the laptop).",
+            color = HudColors.TextMuted,
+            fontSize = 12.sp,
+        )
+        Spacer(Modifier.height(8.dp))
         if (!live) {
             Text(
                 StarlinkSnapshot.STATUS_AWAITING,
@@ -406,42 +449,69 @@ private fun TelemetryCard(streaming: Boolean, s: StarlinkSnapshot, v: VehicleSna
             Text(detail, color = HudColors.TextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(8.dp))
         }
+        // User-friendly order: link health, ping, drop, throughput, obstruction, then uptime.
+        val healthValue = when {
+            live -> "LIVE"
+            streaming && s.bridgeReachable -> "OFFLINE"
+            else -> DASH
+        }
+        val healthUnit = when {
+            live && s.isSnrAboveNoiseFloor == true -> "SNR above noise floor"
+            live && s.isSnrAboveNoiseFloor == false -> "SNR below noise floor"
+            live -> s.status
+            streaming && s.bridgeReachable -> "Bridge up · dish not connected"
+            else -> "connection"
+        }
+        MetricTile("Link", healthValue, healthUnit, Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetricTile("Ping", if (live) fmt(s.popPingLatencyMs, "%.0f") else DASH, "ms", Modifier.weight(1f),
-                alert = live && (s.popPingLatencyMs ?: 0f) >= HybridOutageEngine.LATENCY_THRESHOLD_MS)
-            MetricTile("Drop", if (live) fmt(s.popPingDropRate?.times(100f), "%.1f") else DASH, "%", Modifier.weight(1f),
-                alert = live && (s.popPingDropRate ?: 0f) >= HybridOutageEngine.DROP_THRESHOLD)
-            MetricTile("Obstructed", if (live) fmt(s.fractionObstructed?.times(100f), "%.1f") else DASH, "%", Modifier.weight(1f),
-                alert = live && s.currentlyObstructed == true)
+            MetricTile(
+                "Ping",
+                if (live) fmt(s.popPingLatencyMs, "%.0f") else DASH,
+                "ms",
+                Modifier.weight(1f),
+                alert = live && (s.popPingLatencyMs ?: 0f) >= HybridOutageEngine.LATENCY_THRESHOLD_MS,
+            )
+            MetricTile(
+                "Drop",
+                if (live) fmt(s.popPingDropRate?.times(100f), "%.1f") else DASH,
+                "%",
+                Modifier.weight(1f),
+                alert = live && (s.popPingDropRate ?: 0f) >= HybridOutageEngine.DROP_THRESHOLD,
+            )
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricTile("Downlink", if (live) fmt(s.downlinkMbps, "%.1f") else DASH, "Mbps", Modifier.weight(1f))
             MetricTile("Uplink", if (live) fmt(s.uplinkMbps, "%.1f") else DASH, "Mbps", Modifier.weight(1f))
-            MetricTile("QNX poll", if (live) s.pollLatencyUs?.toString() ?: DASH else DASH, "µs", Modifier.weight(1f))
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricTile(
-                "Speed",
-                if (streaming && v.hasFix) fmt(v.speedMph, "%.1f") else DASH,
-                if (streaming && !v.hasFix) "Acquiring GPS fix…" else "mph",
+                "Obstructed",
+                if (live) fmt(s.fractionObstructed?.times(100f), "%.1f") else DASH,
+                "%",
                 Modifier.weight(1f),
+                alert = live && s.currentlyObstructed == true,
             )
-            MetricTile("G-Force", if (streaming) fmt(v.gForce, "%.2f") else DASH, "g", Modifier.weight(1f))
-            MetricTile("Bridge RTT", if (streaming && s.bridgeReachable) s.httpRoundTripMs?.toString() ?: DASH else DASH,
-                "ms", Modifier.weight(1f))
+            MetricTile("Uptime", if (live) fmtUptime(s.uptimeS) else DASH, "dish uptime", Modifier.weight(1f))
         }
-        if (live) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Dish ${s.deviceId ?: DASH} · fw ${s.softwareVersion ?: DASH} · up ${s.uptimeS?.let { "${it / 3600}h" } ?: DASH}" +
-                    " · SNR ok ${s.isSnrAboveNoiseFloor?.toString() ?: DASH} · status ${s.status}",
-                color = HudColors.TextMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Firmware ${if (live) s.softwareVersion ?: DASH else DASH} · device ${if (live) s.deviceId ?: DASH else DASH}",
+            color = HudColors.TextMuted,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+        // These two are path timings, not dish-reported metrics — keep them labeled as such.
+        val qnxPoll = if (live) s.pollLatencyUs?.let { "$it µs" } ?: DASH else DASH
+        val bridgeRtt = if (streaming && s.bridgeReachable) s.httpRoundTripMs?.let { "$it ms" } ?: DASH else DASH
+        Text(
+            "QNX poll of dish $qnxPoll · phone → QNX bridge RTT $bridgeRtt",
+            color = HudColors.TextMuted,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+        )
     }
 }
 
@@ -466,16 +536,26 @@ private fun MetricTile(label: String, value: String, unit: String, modifier: Mod
     }
 }
 
-// ---------------------------------------------------------------- speedometer
-
 @Composable
-private fun SpeedometerCard(v: VehicleSnapshot) {
-    HudCard(title = "Vehicle Speedometer") {
-        CamrySpeedometer(
-            speedMps = v.speedMps,
-            bearingDeg = v.bearingDeg,
-            modifier = Modifier.padding(horizontal = 8.dp),
+private fun LargeReadout(label: String, value: String, unit: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .background(Color(0xFF0F1924), RoundedCornerShape(12.dp))
+            .border(1.dp, HudColors.Cyan, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 16.dp)
+            .heightIn(min = 108.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(label.uppercase(), color = HudColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(
+            value,
+            color = HudColors.TextPrimary,
+            fontSize = 40.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
         )
+        Text(unit, color = HudColors.TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -737,3 +817,66 @@ private fun localTime(ms: Long): String = SimpleDateFormat("MMM d HH:mm:ss", Loc
 private fun utcFormat(ms: Long): String =
     SimpleDateFormat("HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
         .format(Date(ms))
+
+private fun fmtUptime(seconds: Long?): String {
+    if (seconds == null) return DASH
+    val days = seconds / 86_400
+    val hours = (seconds % 86_400) / 3_600
+    val minutes = (seconds % 3_600) / 60
+    return when {
+        days > 0L -> "${days}d ${hours}h"
+        hours > 0L -> "${hours}h ${minutes}m"
+        else -> "${minutes}m"
+    }
+}
+
+/**
+ * Android Studio / layout preview only. Example values are labeled as such and are
+ * never used by the shipped dashboard, which shows dashes until live hardware arrives.
+ */
+@Preview(name = "Phone + dish readouts", showBackground = true, backgroundColor = 0xFF000000, widthDp = 412)
+@Composable
+private fun PhoneAndDishReadoutsPreview() {
+    // PREVIEW ONLY — clearly labeled example values, not live telemetry.
+    val previewVehicle = VehicleSnapshot(
+        streaming = true,
+        hasFix = true,
+        speedMps = 32.2f / VehicleSnapshot.MPS_TO_MPH,
+        bearingDeg = 48f,
+        gForce = 0.12f,
+    )
+    val previewDish = StarlinkSnapshot(
+        connected = true,
+        status = "live",
+        bridgeReachable = true,
+        deviceId = "preview-dish",
+        softwareVersion = "2025.10.0",
+        uptimeS = 12_600,
+        popPingLatencyMs = 28f,
+        popPingDropRate = 0.002f,
+        downlinkMbps = 84.5f,
+        uplinkMbps = 12.3f,
+        currentlyObstructed = false,
+        fractionObstructed = 0.014f,
+        isSnrAboveNoiseFloor = true,
+        pollLatencyUs = 4,
+        httpRoundTripMs = 18,
+    )
+    StarPulseTheme {
+        Column(
+            modifier = Modifier
+                .background(HudColors.Background)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                "PREVIEW ONLY — example values, not live telemetry",
+                color = HudColors.Cyan,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            PhoneReadoutsCard(streaming = true, v = previewVehicle)
+            DishMetricsCard(streaming = true, s = previewDish)
+        }
+    }
+}
