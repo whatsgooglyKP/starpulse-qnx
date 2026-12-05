@@ -23,6 +23,7 @@ endif
 BIN_DIR      := bin
 STARLINK_RM  := $(BIN_DIR)/starlink_rm
 JITTER_BENCH := $(BIN_DIR)/jitter_bench
+RT_PATH_BENCH := $(BIN_DIR)/rt_path_bench
 VEHICLE_RM   := $(BIN_DIR)/vehicle_rm
 OUTAGE_MONITOR := $(BIN_DIR)/outage_monitor
 
@@ -30,9 +31,13 @@ QNX_USER ?= root
 SSH_OPTS ?= -c aes128-ctr -o MACs=hmac-sha2-256
 QNX_DEST ?= /tmp/starpulse
 
-.PHONY: all clean deploy
+.PHONY: all bench clean deploy
 
-all: $(JITTER_BENCH) $(STARLINK_RM) $(VEHICLE_RM) $(OUTAGE_MONITOR)
+# rt_path_bench is last so a problem building it never blocks the services.
+all: $(JITTER_BENCH) $(STARLINK_RM) $(VEHICLE_RM) $(OUTAGE_MONITOR) $(RT_PATH_BENCH)
+
+# Just the real-time benchmark: make bench
+bench: $(RT_PATH_BENCH)
 
 $(BIN_DIR):
 ifeq ($(OS),Windows_NT)
@@ -43,7 +48,7 @@ endif
 
 STARLINK_RM_SRCS := src/starlink_rm/main.cpp src/starlink_rm/starlink_grpc.cpp
 STARLINK_RM_HDRS := src/starlink_rm/starlink_grpc.hpp src/starlink_rm/proto_wire.hpp \
-                    src/common/qnx_timing.hpp src/common/ipc_protocol.hpp
+                    src/common/qnx_timing.hpp src/common/ipc_protocol.hpp src/common/rt_sched.hpp
 
 $(STARLINK_RM): $(STARLINK_RM_SRCS) $(STARLINK_RM_HDRS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ $(STARLINK_RM_SRCS) $(STARLINK_RM_LIBS)
@@ -51,11 +56,16 @@ $(STARLINK_RM): $(STARLINK_RM_SRCS) $(STARLINK_RM_HDRS) | $(BIN_DIR)
 $(JITTER_BENCH): src/bench/jitter_bench.cpp src/common/qnx_timing.hpp src/common/ipc_protocol.hpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ src/bench/jitter_bench.cpp
 
-$(VEHICLE_RM): src/vehicle_rm/main.cpp src/common/mini_json.hpp src/common/ipc_protocol.hpp | $(BIN_DIR)
+$(RT_PATH_BENCH): src/bench/rt_path_bench.cpp src/common/qnx_timing.hpp src/common/ipc_protocol.hpp \
+                  src/common/rt_sched.hpp | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ src/bench/rt_path_bench.cpp
+
+$(VEHICLE_RM): src/vehicle_rm/main.cpp src/common/mini_json.hpp src/common/ipc_protocol.hpp \
+               src/common/rt_sched.hpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ src/vehicle_rm/main.cpp $(VEHICLE_RM_LIBS)
 
 $(OUTAGE_MONITOR): src/outage_monitor/main.cpp src/outage_monitor/dashboard_html.hpp src/common/mini_json.hpp src/common/qnx_timing.hpp \
-                   src/common/ipc_protocol.hpp | $(BIN_DIR)
+                   src/common/ipc_protocol.hpp src/common/rt_sched.hpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(OUTAGE_MONITOR_DEFS) -o $@ src/outage_monitor/main.cpp $(OUTAGE_MONITOR_LIBS)
 
 deploy: all
@@ -63,7 +73,7 @@ ifndef QNX_IP
 	$(error Set QNX_IP to the VM address from `mkqnximage --getip`, e.g. make deploy QNX_IP=192.168.56.101)
 endif
 	ssh $(SSH_OPTS) $(QNX_USER)@$(QNX_IP) "mkdir -p $(QNX_DEST)"
-	scp $(SSH_OPTS) $(STARLINK_RM) $(JITTER_BENCH) $(VEHICLE_RM) $(OUTAGE_MONITOR) $(QNX_USER)@$(QNX_IP):$(QNX_DEST)/
+	scp $(SSH_OPTS) $(STARLINK_RM) $(JITTER_BENCH) $(VEHICLE_RM) $(OUTAGE_MONITOR) $(RT_PATH_BENCH) $(QNX_USER)@$(QNX_IP):$(QNX_DEST)/
 
 clean:
 ifeq ($(OS),Windows_NT)

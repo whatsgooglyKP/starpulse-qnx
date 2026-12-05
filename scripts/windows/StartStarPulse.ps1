@@ -282,7 +282,7 @@ try {
     }
     if ($ForceDeploy -or $freshBoot -or -not $have -or $newer) {
         $local = @()
-        foreach ($b in ($Bins + @("jitter_bench"))) {
+        foreach ($b in ($Bins + @("jitter_bench", "rt_path_bench"))) {
             $f = Join-Path $RepoDir "bin\$b"
             if (Test-Path $f) { $local += $f }
         }

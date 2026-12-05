@@ -2,7 +2,7 @@
 
 // Header-only QNX 8.0 timing and jitter helpers.
 // Converts ClockCycles() deltas to microseconds via SYSPAGE_ENTRY(qtime)->cycles_per_sec
-// and computes min / p50 / p95 / p99 / max over real measured samples.
+// and computes min / avg / p50 / p95 / p99 / p99.9 / max over real measured samples.
 
 #include <algorithm>
 #include <cstddef>
@@ -51,6 +51,8 @@ struct Stats {
     double p95_us{0.0};
     double p99_us{0.0};
     double max_us{0.0};
+    double avg_us{0.0};
+    double p999_us{0.0};
     std::size_t count{0};
 };
 
@@ -97,7 +99,11 @@ public:
         out.p50_us = percentile_sorted(sorted, 50.0);
         out.p95_us = percentile_sorted(sorted, 95.0);
         out.p99_us = percentile_sorted(sorted, 99.0);
+        out.p999_us = percentile_sorted(sorted, 99.9);
         out.max_us = sorted.back();
+        double sum = 0.0;
+        for (const double x : sorted) sum += x;
+        out.avg_us = sum / static_cast<double>(sorted.size());
         return out;
     }
 
