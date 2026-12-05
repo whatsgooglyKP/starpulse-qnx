@@ -32,6 +32,9 @@
 //                  nested obstruction fields the Pixel app reads)
 //   GET /vehicle   latest /dev/vehicle JSON
 //   GET /events    JSON array of real black-box incidents (latest 50)
+//   POST /reports Drive Report summary from the Android app (one JSON line, <= 64 KiB,
+//                  validated; bounded list + JSON-lines file, see --reports)
+//   GET /reports  stored Drive Report summaries (JSON array, newest last)
 //   GET /metrics   tick_count, p50_us/p95_us/max_us jitter, link states,
 //                  gps_dish_skew (GPS fix vs dish sample gap on the same tick), ...
 //   GET /health    {"ok":true,"service":"starpulse_outage_monitor"}
@@ -48,6 +51,7 @@
 //                  [--capture <path>] [--no-capture]
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdarg>
@@ -58,6 +62,7 @@
 #include <cstring>
 #include <deque>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -105,11 +110,15 @@ struct Config {
     unsigned long ticks = 0;  // 0 = run forever
     std::string capture_path = "/tmp/starpulse_drive_capture.jsonl";
     bool capture_enabled = true;
+    std::string reports_path = "/tmp/starpulse_drive_reports.jsonl";
 };
 
 Config g_cfg;
 
 constexpr std::size_t kMaxEvents = 50;
+constexpr std::size_t kMaxReports = 50;                 // newest Drive Reports kept
+constexpr std::size_t kMaxReportBytes = 64 * 1024;      // per POST /reports body
+constexpr std::size_t kReportsFileCompactBytes = 4ULL * 1024 * 1024;
 constexpr std::size_t kStatsWindow = 4096;
 constexpr std::size_t kMaxDeviceBytes = 64 * 1024;
 constexpr std::uint64_t kCaptureMaxBytes = 32ULL * 1024 * 1024;  // rotate to <path>.prev
@@ -178,6 +187,10 @@ struct Shared {
     std::uint64_t capture_bytes = 0;   // bytes committed to the current capture file
     std::uint64_t capture_lines = 0;   // live ticks recorded since start
     std::uint64_t capture_errors = 0;
+    std::deque<std::pair<std::string, std::string>> reports;  // (id, one-line JSON), oldest first
+    std::uint64_t reports_file_bytes = 0;
+    std::uint64_t reports_write_errors = 0;
+    std::uint64_t reports_rejected = 0;
     // GPS-to-dish sample skew on the same tick, in microseconds (|a - b|).
     std::vector<double> gps_skew_us;      // vehicle fix_utc_ms vs starlink polled_at_unix_ms
     std::vector<double> rx_skew_us;       // vehicle received_at_unix_ms vs polled_at_unix_ms (QNX clock)
@@ -546,6 +559,194 @@ void capture_tick(const TickInfo& t, bool dish_live, const std::string& dish_doc
     pthread_mutex_unlock(&g_mutex);
 }
 
+
+// ------------------------------------------------------------------ Drive Reports
+
+// A Drive Report summary is posted by the Android app when the user taps
+// Generate Report. It is validated, stored in a bounded in-memory list, and
+// appended to a JSON-lines file. Nothing is ever created by outage_monitor itself.
+
+bool geo_pair_ok(const js::Value& v) {
+    if (!v.is_array() || v.arr.size() != 2 || !v.arr[0].is_number() || !v.arr[1].is_number()) return false;
+    const double lat = v.arr[0].num, lon = v.arr[1].num;
+    return lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0;
+}
+
+bool geo_list_ok(const js::Value* v, std::size_t max_n) {
+    if (v == nullptr) return true;
+    if (!v->is_array() || v->arr.size() > max_n) return false;
+    for (const auto& p : v->arr) {
+        if (!geo_pair_ok(p)) return false;
+    }
+    return true;
+}
+
+bool str_list_ok(const js::Value* v, std::size_t max_n, std::size_t max_len) {
+    if (v == nullptr) return true;
+    if (!v->is_array() || v->arr.size() > max_n) return false;
+    for (const auto& s : v->arr) {
+        if (!s.is_string() || s.str.size() > max_len) return false;
+    }
+    return true;
+}
+
+// Returns "" when valid, otherwise a short machine-readable reason.
+std::string validate_report(const std::string& body, std::string& id_out) {
+    if (body.empty()) return "empty_body";
+    if (body.size() > kMaxReportBytes) return "too_large";
+    if (body.find('\n') != std::string::npos || body.find('\r') != std::string::npos) {
+        return "must_be_single_line_json";
+    }
+    js::Value root;
+    if (!js::parse(body, root) || !root.is_object()) return "invalid_json";
+    const js::Value* id = root.get("id");
+    if (id == nullptr || !id->is_string() || id->str.empty() || id->str.size() > 64) return "bad_id";
+    for (const char ch : id->str) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == '"' || c == '\\') return "bad_id";
+    }
+    double start_ms = 0.0, stop_ms = 0.0;
+    if (!js::get_number(root.get("start_ms"), start_ms) || !js::get_number(root.get("stop_ms"), stop_ms)) {
+        return "bad_session_times";
+    }
+    if (start_ms < 1.0e12 || stop_ms < start_ms) return "bad_session_times";
+    const char* const kNum[] = {"distance_mi", "connected_pct", "drop_count", "ping_p50_ms", "ping_p95_ms"};
+    for (const char* k : kNum) {
+        const js::Value* v = root.get(k);
+        if (v != nullptr && !v->is_null() && !v->is_number()) return "bad_number";
+    }
+    const js::Value* cp = root.get("connected_pct");
+    if (cp != nullptr && cp->is_number() && (cp->num < 0.0 || cp->num > 100.0)) return "bad_number";
+    if (!geo_list_ok(root.get("route"), 400)) return "bad_route";
+    if (!str_list_ok(root.get("findings"), 12, 400)) return "bad_findings";
+    if (!str_list_ok(root.get("next_drive"), 12, 600)) return "bad_next_drive";
+    const js::Value* worst = root.get("worst");
+    if (worst != nullptr && !worst->is_null()) {
+        if (!worst->is_object() || !geo_list_ok(worst->get("points"), 80)) return "bad_worst";
+    }
+    const js::Value* drops = root.get("drops");
+    if (drops != nullptr && (!drops->is_array() || drops->arr.size() > 60)) return "bad_drops";
+    const js::Value* where = root.get("where_next");
+    if (where != nullptr && (!where->is_array() || where->arr.size() > 4)) return "bad_where_next";
+    id_out = id->str;
+    return "";
+}
+
+bool write_all_fd(int fd, const std::string& s) {
+    std::size_t off = 0;
+    while (off < s.size()) {
+        const ssize_t w = write(fd, s.data() + off, s.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        off += static_cast<std::size_t>(w);
+    }
+    return true;
+}
+
+// Called with g_mutex held. Rewrites the file from memory (atomic rename).
+void reports_compact_locked() {
+    const std::string tmp = g_cfg.reports_path + ".tmp";
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        ++g_shared.reports_write_errors;
+        return;
+    }
+    std::uint64_t bytes = 0;
+    bool ok = true;
+    for (const auto& r : g_shared.reports) {
+        const std::string l = r.second + "\n";
+        ok = ok && write_all_fd(fd, l);
+        bytes += l.size();
+    }
+    ok = ok && fsync(fd) == 0;
+    close(fd);
+    if (ok && rename(tmp.c_str(), g_cfg.reports_path.c_str()) == 0) {
+        g_shared.reports_file_bytes = bytes;
+    } else {
+        unlink(tmp.c_str());
+        ++g_shared.reports_write_errors;
+    }
+}
+
+// Stores a validated report. Same id replaces the earlier row (re-tapping Generate Report).
+bool reports_store(const std::string& id, const std::string& line) {
+    pthread_mutex_lock(&g_mutex);
+    bool replaced = false;
+    for (auto it = g_shared.reports.begin(); it != g_shared.reports.end(); ++it) {
+        if (it->first == id) {
+            g_shared.reports.erase(it);
+            replaced = true;
+            break;
+        }
+    }
+    g_shared.reports.emplace_back(id, line);
+    while (g_shared.reports.size() > kMaxReports) g_shared.reports.pop_front();
+    bool ok = true;
+    if (replaced || g_shared.reports_file_bytes + line.size() + 1 > kReportsFileCompactBytes) {
+        reports_compact_locked();
+        ok = g_shared.reports_write_errors == 0;
+    } else {
+        const int fd = open(g_cfg.reports_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0 || !write_all_fd(fd, line + "\n") || fsync(fd) != 0) {
+            ++g_shared.reports_write_errors;
+            ok = false;
+        } else {
+            g_shared.reports_file_bytes += line.size() + 1;
+        }
+        if (fd >= 0) close(fd);
+    }
+    pthread_mutex_unlock(&g_mutex);
+    return ok;
+}
+
+// Loads the newest valid lines from the file at start-up; later lines win on equal id.
+void reports_load() {
+    FILE* f = std::fopen(g_cfg.reports_path.c_str(), "r");
+    if (f == nullptr) return;
+    std::string line;
+    int ch;
+    auto take = [&]() {
+        std::string id;
+        if (!line.empty() && validate_report(line, id).empty()) {
+            for (auto it = g_shared.reports.begin(); it != g_shared.reports.end(); ++it) {
+                if (it->first == id) {
+                    g_shared.reports.erase(it);
+                    break;
+                }
+            }
+            g_shared.reports.emplace_back(id, line);
+            while (g_shared.reports.size() > kMaxReports) g_shared.reports.pop_front();
+        }
+        line.clear();
+    };
+    while ((ch = std::fgetc(f)) != EOF) {
+        if (ch == '\n') {
+            take();
+        } else if (line.size() <= kMaxReportBytes) {
+            line.push_back(static_cast<char>(ch));
+        }
+    }
+    take();
+    std::fclose(f);
+    struct stat st;
+    std::memset(&st, 0, sizeof(st));
+    if (stat(g_cfg.reports_path.c_str(), &st) == 0) g_shared.reports_file_bytes = static_cast<std::uint64_t>(st.st_size);
+}
+
+std::string reports_json() {
+    pthread_mutex_lock(&g_mutex);
+    std::string o = "[";
+    bool first = true;
+    for (const auto& r : g_shared.reports) {
+        if (!first) o += ",";
+        first = false;
+        o += r.second;
+    }
+    o += "]";
+    pthread_mutex_unlock(&g_mutex);
+    return o;
+}
+
 // ------------------------------------------------------------------ HTTP bridge
 
 tmg::Stats stats_of(const std::vector<double>& ring) {
@@ -600,6 +801,10 @@ std::string metrics_json() {
     o += ",\"capture_bytes\":" + js::num_u64(s.capture_bytes);
     o += ",\"capture_lines\":" + js::num_u64(s.capture_lines);
     o += ",\"capture_write_errors\":" + js::num_u64(s.capture_errors);
+    o += ",\"reports_count\":" + js::num_u64(s.reports.size());
+    o += ",\"reports_path\":";
+    js::append_escaped(o, g_cfg.reports_path);
+    o += ",\"reports_write_errors\":" + js::num_u64(s.reports_write_errors);
     o += ",\"sched_policy\":";
     o += s.sched_policy == SCHED_FIFO ? "\"SCHED_FIFO\"" : (s.sched_policy == SCHED_RR ? "\"SCHED_RR\"" : "\"other\"");
     o += ",\"sched_priority\":" + std::to_string(s.sched_prio);
@@ -655,7 +860,7 @@ void respond_ct(int fd, int code, const char* reason, const char* ctype, const s
     h += ctype;
     h += "\r\n";
     h += "Access-Control-Allow-Origin: *\r\n";
-    h += "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
+    h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
     h += "Access-Control-Allow-Headers: *\r\n";
     h += "Cache-Control: no-store\r\n";
     h += "Connection: close\r\n";
@@ -714,6 +919,77 @@ void respond_capture(int fd, bool head) {
     close(rfd);
 }
 
+// Case-insensitive "Name: value" lookup in the header block; returns "" if absent.
+std::string header_value(const std::string& head, const char* name) {
+    const std::string n = std::string("\r\n") + name + ":";
+    std::string lower = head;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string ln = n;
+    for (char& c : ln) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::size_t p = lower.find(ln);
+    if (p == std::string::npos) return "";
+    std::size_t b = p + ln.size();
+    const std::size_t e = head.find("\r\n", b);
+    while (b < head.size() && (head[b] == ' ' || head[b] == '\t')) ++b;
+    return head.substr(b, (e == std::string::npos ? head.size() : e) - b);
+}
+
+// POST /reports: bounded, validated, then stored. `req` holds the headers and any body bytes read so far.
+void handle_post_report(int fd, const std::string& req) {
+    const std::size_t hend = req.find("\r\n\r\n");
+    if (hend == std::string::npos) {
+        respond(fd, 400, "Bad Request", "{\"error\":\"bad_request\"}", false);
+        return;
+    }
+    const std::string head = req.substr(0, hend + 2);
+    const std::string cl = header_value(head, "content-length");
+    char* endp = nullptr;
+    const unsigned long long len = cl.empty() ? 0ULL : std::strtoull(cl.c_str(), &endp, 10);
+    if (cl.empty() || endp == cl.c_str() || len == 0) {
+        respond(fd, 411, "Length Required", "{\"error\":\"content_length_required\"}", false);
+        return;
+    }
+    if (len > kMaxReportBytes) {
+        pthread_mutex_lock(&g_mutex);
+        ++g_shared.reports_rejected;
+        pthread_mutex_unlock(&g_mutex);
+        respond(fd, 413, "Payload Too Large", "{\"error\":\"too_large\",\"max_bytes\":65536}", false);
+        return;
+    }
+    std::string body = req.substr(hend + 4);
+    char buf[4096];
+    while (body.size() < len) {
+        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        body.append(buf, static_cast<std::size_t>(n));
+        if (body.size() > kMaxReportBytes) break;
+    }
+    if (body.size() < len) {
+        respond(fd, 400, "Bad Request", "{\"error\":\"incomplete_body\"}", false);
+        return;
+    }
+    body.resize(static_cast<std::size_t>(len));
+    std::string id;
+    const std::string why = validate_report(body, id);
+    if (!why.empty()) {
+        pthread_mutex_lock(&g_mutex);
+        ++g_shared.reports_rejected;
+        pthread_mutex_unlock(&g_mutex);
+        std::string o = "{\"error\":\"invalid_report\",\"reason\":";
+        js::append_escaped(o, why);
+        o += "}";
+        respond(fd, 400, "Bad Request", o, false);
+        return;
+    }
+    const bool persisted = reports_store(id, body);
+    sp_log(false, "drive report stored id=%s bytes=%zu persisted=%d", id.c_str(), body.size(), persisted ? 1 : 0);
+    std::string o = "{\"ok\":true,\"id\":";
+    js::append_escaped(o, id);
+    o += std::string(",\"persisted\":") + (persisted ? "true" : "false") + "}";
+    respond(fd, 201, "Created", o, false);
+}
+
 void* http_conn_main(void* arg) {
     const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(arg));
     timeval tv{};
@@ -747,7 +1023,9 @@ void* http_conn_main(void* arg) {
     while (path.size() > 1 && path.back() == '/') path.pop_back();
 
     const bool head = method == "HEAD";
-    if (method == "OPTIONS") {
+    if (method == "POST" && path == "/reports") {
+        handle_post_report(fd, req);
+    } else if (method == "OPTIONS") {
         respond(fd, 204, "No Content", "", true);
     } else if (method != "GET" && !head) {
         respond(fd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", false);
@@ -759,6 +1037,8 @@ void* http_conn_main(void* arg) {
         respond(fd, 200, "OK", events_json(), head);
     } else if (path == "/metrics") {
         respond(fd, 200, "OK", metrics_json(), head);
+    } else if (path == "/reports") {
+        respond(fd, 200, "OK", reports_json(), head);
     } else if (path == "/health") {
         respond(fd, 200, "OK", "{\"ok\":true,\"service\":\"starpulse_outage_monitor\"}", head);
     } else if (path == "/capture") {
@@ -769,7 +1049,7 @@ void* http_conn_main(void* arg) {
     } else {
         respond(fd, 404, "Not Found",
                 "{\"error\":\"not_found\",\"endpoints\":[\"/\",\"/starlink\",\"/vehicle\",\"/events\","
-                "\"/metrics\",\"/health\",\"/capture\"]}",
+                "\"/metrics\",\"/health\",\"/capture\",\"/reports\"]}",
                 head);
     }
     shutdown(fd, SHUT_WR);
@@ -837,7 +1117,8 @@ void usage(const char* argv0) {
                  "  --shock-min-mph  minimum speed for a road shock, 0 = any (default 3)\n"
                  "  --ticks          exit after n ticks (default 0 = run forever)\n"
                  "  --capture        live drive-capture JSONL path (default /tmp/starpulse_drive_capture.jsonl)\n"
-                 "  --no-capture     disable the drive capture and GET /capture\n",
+                 "  --no-capture     disable the drive capture and GET /capture\n"
+                 "  --reports        Drive Reports JSON-lines file (default /tmp/starpulse_drive_reports.jsonl)\n",
                  argv0);
 }
 
@@ -885,6 +1166,10 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             const char* v = need("--capture");
             if (v == nullptr) return false;
             cfg.capture_path = v;
+        } else if (a == "--reports") {
+            const char* v = need("--reports");
+            if (v == nullptr) return false;
+            cfg.reports_path = v;
         } else if (a == "--no-capture") {
             cfg.capture_enabled = false;
         } else if (a == "--period-ms") {
@@ -937,6 +1222,7 @@ int main(int argc, char** argv) {
     }
 
     capture_open();
+    reports_load();
 
     g_shared.starlink_doc = unavailable_doc("awaiting_first_tick", g_cfg.starlink_path, "");
     g_shared.vehicle_doc = unavailable_doc("awaiting_first_tick", g_cfg.vehicle_path, "");

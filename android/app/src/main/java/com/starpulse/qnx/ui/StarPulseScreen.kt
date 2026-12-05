@@ -788,7 +788,8 @@ private fun DriveReportCard(
             streaming -> "Recording. Stop streaming to generate the report for this drive."
             !sessionStopped -> "Start and stop a recording to generate its report."
             state is ReportUiState.Generating -> "Reading the QNX capture, naming roads and drawing the map…"
-            state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}"
+            state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}" +
+                (state.bridgeNote?.let { "\n$it" } ?: "")
             state is ReportUiState.Failed -> state.message
             !hasData -> "No phone data in this session; the report will use the QNX capture if it is reachable."
             else -> "Ready: the report covers your last recording, start to stop."

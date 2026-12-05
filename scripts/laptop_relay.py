@@ -13,8 +13,9 @@ Bytes are forwarded unchanged; the relay never creates or edits telemetry.
 Mission Control dashboard: GET / and GET /index.html on the TCP port are served
 straight from dashboard/index.html on this laptop (no QNX rebuild needed), so
 right after `git pull` open  http://127.0.0.1:9202/  . Every other request,
-including /starlink /vehicle /events /metrics /health /capture, is forwarded to
-QNX outage_monitor unchanged.
+including /starlink /vehicle /events /metrics /health /capture and GET/POST
+/reports (Drive Reports from the Android app), is forwarded to QNX
+outage_monitor unchanged.
 
 Drive capture: real Pixel UDP frames and live /starlink responses flowing
 through the relay are appended to captures/drive_YYYYMMDD_HHMMSS.jsonl (repo

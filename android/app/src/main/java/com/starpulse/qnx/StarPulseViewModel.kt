@@ -14,7 +14,10 @@ import com.starpulse.qnx.report.DriveAnalysis
 import com.starpulse.qnx.report.DriveReportBuilder
 import com.starpulse.qnx.report.DriveReportStore
 import com.starpulse.qnx.report.NominatimRoadNamer
+import com.starpulse.qnx.report.DriveReportSummary
 import com.starpulse.qnx.report.OsmTileSource
+import com.starpulse.qnx.report.PostResult
+import com.starpulse.qnx.report.ReportPoster
 import com.starpulse.qnx.report.QnxCaptureClient
 import com.starpulse.qnx.report.SignalDrop
 import com.starpulse.qnx.report.RemoteCapture
@@ -38,7 +41,7 @@ import kotlinx.coroutines.withContext
 sealed class ReportUiState {
     data object Idle : ReportUiState()
     data object Generating : ReportUiState()
-    data class Saved(val pdfName: String, val jsonName: String, val pdfUri: Uri) : ReportUiState()
+    data class Saved(val pdfName: String, val jsonName: String, val pdfUri: Uri, val bridgeNote: String? = null) : ReportUiState()
     data class Failed(val message: String) : ReportUiState()
 }
 
@@ -216,7 +219,19 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 val saved = withContext(Dispatchers.IO) { DriveReportStore.save(app, report, tileSource) }
+                // Show the saved PDF first; adding the Mission Control row never blocks or breaks it.
                 _reportState.value = ReportUiState.Saved(saved.pdfDisplayName, saved.jsonDisplayName, saved.pdfUri)
+                val note = if (host == null) {
+                    PostResult.Failed("no bridge host set").note()
+                } else {
+                    withContext(Dispatchers.IO) {
+                        runCatching { ReportPoster.post(host, DriveReportSummary.payload(report)) }
+                            .getOrElse { PostResult.Failed("could not send") }
+                    }.note()
+                }
+                _reportState.update { cur ->
+                    if (cur is ReportUiState.Saved && cur.pdfUri == saved.pdfUri) cur.copy(bridgeNote = note) else cur
+                }
             } catch (t: Throwable) {
                 _reportState.value = ReportUiState.Failed(t.message ?: t.javaClass.simpleName)
             }

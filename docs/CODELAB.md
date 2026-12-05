@@ -43,7 +43,7 @@ flowchart TB
   Relay -->|"UDP 0.0.0.0:9201"| VRM
   SRM -->|"open / read = MsgSend _IO_READ"| OM
   VRM -->|"open / read = MsgSend _IO_READ"| OM
-  OM -->|"HTTP /starlink /vehicle /events /metrics /capture"| Relay
+  OM -->|"HTTP /starlink /vehicle /events /metrics /capture /reports"| Relay
   Relay --> HUD
   Relay --> Pixel
 ```
@@ -330,6 +330,7 @@ Flags: `--http-port` (default `9202`), `--log` (default `/tmp/starpulse_blackbox
 | `GET /starlink` | Latest `/dev/starlink` document, plus top-level copies of nested obstruction / GPS fields the Pixel app reads |
 | `GET /vehicle` | Latest `/dev/vehicle` document |
 | `GET /events` | JSON array of real black-box incidents (latest 50) |
+| `POST /reports`, `GET /reports` | **Drive Reports.** The Android app POSTs one compact JSON summary (≤ 64 KiB: session id, date, start/stop ET, distance, connected %, drop count, ping p50/p95, downsampled route and worst-section points, findings, next-drive checks, where-to-test-next) when someone taps **Generate Report**; nothing is added during a drive. `outage_monitor` validates and bounds it, replaces a row with the same session id, keeps the newest 50 in memory and appends to a JSON-lines file (`--reports <path>`, default `/tmp/starpulse_drive_reports.jsonl`, which may not survive a reboot on QNX tmpfs, so pass a persistent path to keep reports). `GET /reports` returns the list as a JSON array, oldest first. `201` on add, `400` invalid, `413` too large |
 | `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, link flags, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority`, `gps_dish_skew{}` / `vehicle_rx_dish_skew{}` (GPS-fix-to-dish-sample gap on the same tick, ms) |
 | `GET /health` | `{"ok":true,"service":"starpulse_outage_monitor"}` |
 | `GET /`, `GET /index.html` | Embedded Mission Control HUD (`text/html`, from `dashboard/index.html` via `src/outage_monitor/dashboard_html.hpp`) |
@@ -346,7 +347,7 @@ The VM lives on the VirtualBox host-only network. The phone lives on the Starlin
 - UDP `0.0.0.0:9201` → `192.168.56.101:9201` (`vehicle_rm`)
 - TCP `0.0.0.0:9202` → `192.168.56.101:9202` (`outage_monitor`)
 
-`GET /` and `GET /index.html` are served from `dashboard/index.html` on the laptop so you can `git pull` and refresh the HUD without rebuilding QNX. Every other path (`/starlink`, `/vehicle`, `/events`, `/metrics`, `/health`, `/capture`) is proxied to the VM. Real Pixel UDP frames and live `/starlink` responses are also appended to `captures/drive_YYYYMMDD_HHMMSS.jsonl` (git-ignored; created on the first real frame; disable with `--no-capture`).
+`GET /` and `GET /index.html` are served from `dashboard/index.html` on the laptop so you can `git pull` and refresh the HUD without rebuilding QNX. Every other path (`/starlink`, `/vehicle`, `/events`, `/metrics`, `/health`, `/capture`, `GET`/`POST /reports`) is proxied to the VM. Real Pixel UDP frames and live `/starlink` responses are also appended to `captures/drive_YYYYMMDD_HHMMSS.jsonl` (git-ignored; created on the first real frame; disable with `--no-capture`).
 
 ### Firewall (once, from an Administrator `cmd`)
 
@@ -364,7 +365,7 @@ python scripts\laptop_relay.py --qnx-ip 192.168.56.101
 The script prints the laptop's Wi-Fi IPv4 address(es) and:
 
 ```
-Mission Control dashboard: http://127.0.0.1:9202/
+Mission Control dashboard (Drive Reports list + detail, Live Telemetry tab): http://127.0.0.1:9202/
 ```
 
 Open that URL in Chrome. You should see live speed, ping, down/up Mbps, obstruction, packet drop, G-force, GPS sats, `SCHED_FIFO` jitter, sparklines, and the outage log — or `—` / `Awaiting QNX / Starlink` until real data arrives. Traffic stats print every 10 seconds (`--stats-s`).
@@ -377,7 +378,7 @@ On first launch:
 
 1. Tap **Start Live Streaming** and allow **Precise** location.
 2. Set **QNX bridge host IP** to the laptop's Wi-Fi IPv4 (`ipconfig`), then **Save**.
-3. The Camry-style monochrome 0–140 MPH speedometer is driven by real GPS + IMU fusion; it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives. The live route trail, the **Signal drops** list (road name, time, metric, duration, obstruction %), and the Hybrid Outage Engine (Gemini Nano on-device in a dead zone, cloud only when online) use the same real frames. Incidents are appended to `filesDir/starpulse_incidents.jsonl`. After you stop a recording, **Generate Report** writes the **StarPulse QNX Drive Report** (PDF + JSON) to `Downloads/StarPulse` for that session, start to stop: a route map with a Florida inset and the worst 0.5-mile section in blue, plain-language findings, the score formula, what to check on the next drive, where to test next, and the last known position. It prefers QNX `/capture`, `/events` and `/metrics` when reachable and falls back to the phone's session, labeled by source. Road names come from OpenStreetMap Nominatim (1 request/s, cached; `scripts/geocode.py` is the matching laptop helper).
+3. The Camry-style monochrome 0–140 MPH speedometer is driven by real GPS + IMU fusion; it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives. The live route trail, the **Signal drops** list (road name, time, metric, duration, obstruction %), and the Hybrid Outage Engine (Gemini Nano on-device in a dead zone, cloud only when online) use the same real frames. Incidents are appended to `filesDir/starpulse_incidents.jsonl`. After you stop a recording, **Generate Report** writes the **StarPulse QNX Drive Report** (PDF + JSON) to `Downloads/StarPulse` for that session and POSTs a compact summary to `/reports` on the same bridge host so it appears on the dashboard's Drive Reports list (a failed POST only shows a small note; the PDF and share sheet are never blocked), start to stop: a route map with a Florida inset and the worst 0.5-mile section in blue, plain-language findings, the score formula, what to check on the next drive, where to test next, and the last known position. It prefers QNX `/capture`, `/events` and `/metrics` when reachable and falls back to the phone's session, labeled by source. Road names come from OpenStreetMap Nominatim (1 request/s, cached; `scripts/geocode.py` is the matching laptop helper).
 
 ### What a real road test looks like
 

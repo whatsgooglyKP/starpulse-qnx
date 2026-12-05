@@ -69,6 +69,7 @@ class DriveReportRenderTest {
             println("SAMPLE page ${i + 1} red=${redPixels(bmp)}")
         }
         File(work, "sample-report.json").writeText(report.toJson().toString(2))
+        File(work, "sample-summary.json").writeBytes(DriveReportSummary.payload(report))
     }
 
     // ------------------------------------------------------------------ TEST DATA
