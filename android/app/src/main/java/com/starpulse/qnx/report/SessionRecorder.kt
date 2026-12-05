@@ -69,8 +69,11 @@ class SessionRecorder(private val maxSamples: Int = MAX_SAMPLES) {
 
     fun snapshot(): List<SessionSample> = synchronized(lock) { items.toList() }
 
-    /** Drops everything (a new recording starts with an empty in-memory buffer; disk keeps old sessions). */
-    fun clear() = synchronized(lock) { items.clear() }
+    /** Drops the in-memory buffer only. Saved session files on disk are not touched. */
+    fun clear() = synchronized(lock) {
+        items.clear()
+        _hasData.value = false
+    }
 
     fun isEmpty(): Boolean = synchronized(lock) { items.isEmpty() }
 

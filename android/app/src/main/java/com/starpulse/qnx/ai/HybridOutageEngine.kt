@@ -114,6 +114,15 @@ class HybridOutageEngine(
         _outageActive.value = false
     }
 
+    /**
+     * Clears the in-memory live incident list shown on screen.
+     * Does not delete [incidentsFile] or any saved session / report.
+     */
+    fun clearLiveIncidents() {
+        _incidents.value = emptyList()
+        resetLinkState()
+    }
+
     private fun evaluate(s: StarlinkSnapshot) {
         val reasons = degradationReasons(s)
         if (s.connected) everConnected = true

@@ -82,6 +82,12 @@ class QnxStarlinkClient(private val scope: CoroutineScope) {
         _snapshot.value = StarlinkSnapshot(status = "Streaming stopped")
     }
 
+    /** Resets /dev/starlink readouts to the idle awaiting state. No-op while polling. */
+    fun clearLiveReadings() {
+        if (pollJob?.isActive == true) return
+        _snapshot.value = StarlinkSnapshot()
+    }
+
     private suspend fun pollLoop() {
         var nextTick = SystemClock.elapsedRealtime()
         while (currentCoroutineContext().isActive) {

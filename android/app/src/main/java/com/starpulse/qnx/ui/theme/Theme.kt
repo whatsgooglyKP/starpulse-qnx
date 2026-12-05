@@ -21,6 +21,8 @@ object HudColors {
     val Violet = Color(0xFF4285F4)     // Bright Google Blue
     val TextPrimary = Color(0xFFFFFFFF)
     val TextMuted = Color(0xFFD0D7E2)
+    /** Cerulean #007BA7 — explicit exception for the Reset for New Drive button only. */
+    val ResetCerulean = Color(0xFF007BA7)
 }
 
 private val HudScheme = darkColorScheme(

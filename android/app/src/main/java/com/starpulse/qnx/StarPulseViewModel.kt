@@ -174,6 +174,53 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         _route.value = RouteTrail(startedAtMs = System.currentTimeMillis())
     }
 
+    /**
+     * Prepares the live UI for another drive: clears the saved laptop IP (so the next
+     * start rediscovers the relay), the map trail / outage pins, and live readouts.
+     * Saved session files and reports are never deleted. An unfinished session is
+     * finalized through [SessionLog] (same path as crash recovery), not discarded.
+     * No-op while live streaming; the button is disabled then.
+     *
+     * @return true if the reset ran, false if it was ignored because streaming is on.
+     */
+    fun resetForNewDrive(): Boolean {
+        if (_streaming.value) return false
+        runCatching {
+            if (sessionLog.activeId != null) {
+                sessionLog.end(System.currentTimeMillis())
+            } else {
+                sessionLog.recoverUnfinished()
+            }
+        }
+        val list = runCatching { sessionLog.list() }.getOrDefault(emptyList())
+        _savedSessions.value = list
+        val latest = list.firstOrNull { it.stopMs != null }
+        _session.value = latest?.let { RecordingSession(it.startMs, it.stopMs, it.id, it.recovered) }
+        settingsStore.update("", settings.value.cloudApiKey)
+        _discoveredHost.value = null
+        _discoveryNote.value = null
+        clearRoute()
+        sessionRecorder.clear()
+        engine.clearLiveIncidents()
+        vehicleStreamer.clearLiveReadings()
+        starlinkClient.clearLiveReadings()
+        _signalDrops.value = emptyList()
+        _reportState.value = ReportUiState.Idle
+        _liveResetGeneration.update { it + 1 }
+        return true
+    }
+
+    /** Bumps when [resetForNewDrive] runs so the host field follows the cleared IP. */
+    private val _liveResetGeneration = MutableStateFlow(0)
+    val liveResetGeneration: StateFlow<Int> = _liveResetGeneration.asStateFlow()
+
+    /** Test hook: seed a saved host, a discovered host and a trail without starting sensors. */
+    internal fun seedLiveStateForTest(host: String, trail: RouteTrail, apiKey: String = "") {
+        settingsStore.update(host, apiKey)
+        _discoveredHost.value = host
+        _route.value = trail
+    }
+
     /** Manual host wins when set; otherwise the relay found by broadcast discovery. */
     private fun hostOrNull(s: StarPulseSettings = settings.value): String? =
         if (s.hasUsableHost) s.qnxHost else _discoveredHost.value

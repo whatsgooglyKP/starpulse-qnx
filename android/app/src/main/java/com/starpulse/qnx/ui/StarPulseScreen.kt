@@ -30,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -37,12 +38,16 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,6 +82,7 @@ import com.starpulse.qnx.report.DropMetric
 import com.starpulse.qnx.report.NominatimRoadNamer
 import com.starpulse.qnx.report.SignalDrop
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.starpulse.qnx.ai.GeminiNanoClient
 import com.starpulse.qnx.ai.HybridOutageEngine
 import com.starpulse.qnx.ai.OutageIncident
@@ -116,8 +122,12 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
     val signalDrops by vm.signalDrops.collectAsStateWithLifecycle()
     val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
     val discoveryNote by vm.discoveryNote.collectAsStateWithLifecycle()
+    val liveResetGeneration by vm.liveResetGeneration.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val hasReportData = sessionHasData || route.points.isNotEmpty() || incidents.isNotEmpty()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarScope = rememberCoroutineScope()
+    var confirmReset by remember { mutableStateOf(false) }
 
     var permissionMessage by remember { mutableStateOf<String?>(null) }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -155,11 +165,14 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
     val starlinkLive = streaming && starlink.connected
     val cloudReady = online && settings.cloudApiKey.isNotBlank()
 
-    LazyColumn(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(HudColors.Background)
             .safeDrawingPadding(),
+    ) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -183,6 +196,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 onToggle = onToggle,
                 discoveryNote = discoveryNote,
                 onFindLaptop = vm::findBridgeNow,
+                resetGeneration = liveResetGeneration,
             )
         }
         item { PhoneReadoutsCard(streaming, vehicle, phoneCardTitle(context.contentResolver)) }
@@ -219,7 +233,66 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 },
             )
         }
+        item {
+            ResetForNewDriveButton(
+                enabled = !streaming,
+                onClick = { confirmReset = true },
+            )
+        }
         item { Spacer(Modifier.height(24.dp)) }
+    }
+
+    SnackbarHost(
+        hostState = snackbarHostState,
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) { data ->
+        Snackbar(
+            snackbarData = data,
+            containerColor = Color.Black,
+            contentColor = Color.White,
+        )
+    }
+
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            containerColor = Color.Black,
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            title = {
+                Text("Reset for a New Drive?", fontWeight = FontWeight.Bold, color = Color.White)
+            },
+            text = {
+                Text(
+                    "Clears the saved laptop IP, the map trail and the live readings. Your saved drives and reports are kept.",
+                    color = Color.White,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmReset = false
+                        if (vm.resetForNewDrive()) {
+                            snackbarScope.launch {
+                                snackbarHostState.showSnackbar("Ready for a New Drive")
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = HudColors.ResetCerulean,
+                        contentColor = Color.White,
+                    ),
+                ) { Text("Reset", fontWeight = FontWeight.Bold, color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmReset = false }) {
+                    Text("Cancel", fontWeight = FontWeight.Bold, color = Color.White)
+                }
+            },
+        )
+    }
     }
 }
 
@@ -310,6 +383,7 @@ private fun SettingsBar(
     onToggle: () -> Unit,
     discoveryNote: String? = null,
     onFindLaptop: () -> Unit = {},
+    resetGeneration: Int = 0,
 ) {
     var host by rememberSaveable { mutableStateOf(settings.qnxHost) }
     var key by rememberSaveable { mutableStateOf(settings.cloudApiKey) }
@@ -319,6 +393,12 @@ private fun SettingsBar(
         if (host.isEmpty() || host.trim() == lastSavedHost) host = settings.qnxHost
         lastSavedHost = settings.qnxHost
         if (key.isEmpty()) key = settings.cloudApiKey
+    }
+    LaunchedEffect(resetGeneration) {
+        if (resetGeneration > 0) {
+            host = settings.qnxHost
+            lastSavedHost = settings.qnxHost
+        }
     }
     val dirty = host.trim() != settings.qnxHost || key.trim() != settings.cloudApiKey
     val keyboard = LocalSoftwareKeyboardController.current
@@ -762,6 +842,41 @@ private fun SignalDropRow(d: SignalDrop, place: String) {
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
         )
+    }
+}
+
+@Composable
+private fun ResetForNewDriveButton(enabled: Boolean, onClick: () -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Button(
+            onClick = onClick,
+            enabled = enabled,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = HudColors.ResetCerulean,
+                contentColor = Color.White,
+                disabledContainerColor = Color(0xFF2A2A2A),
+                disabledContentColor = Color(0xFF8A8A8A),
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp),
+        ) {
+            Text(
+                "Reset for New Drive",
+                color = if (enabled) Color.White else Color(0xFF8A8A8A),
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+            )
+        }
+        if (!enabled) {
+            Text(
+                "Stop Live Streaming to reset for a new drive.",
+                color = HudColors.TextMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
     }
 }
 

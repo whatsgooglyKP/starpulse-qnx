@@ -198,6 +198,13 @@ class VehicleTelemetryStreamer(
         _snapshot.update { it.copy(streaming = false, speedMps = null) }
     }
 
+    /** Clears speed, G-force and GPS readouts after a drive is stopped. No-op while streaming. */
+    fun clearLiveReadings() {
+        if (_snapshot.value.streaming) return
+        resetSpeedFusion()
+        _snapshot.value = VehicleSnapshot()
+    }
+
     private fun resetSpeedFusion() {
         lastGpsSpeedMps = null
         lastGpsSpeedElapsedNs = 0L
