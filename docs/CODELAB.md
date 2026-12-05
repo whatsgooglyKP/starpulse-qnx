@@ -12,6 +12,8 @@ This is my first C++17 project on QNX 8.0. If I can mount two resource managers,
 
 **Why an RTOS matters here.** A moving vehicle doesn't get to retry a dropped packet in comfort. When a tree line, overpass, or roof-rack shadow knocks the dish, you need a scheduler that still wakes up on time, IPC that stays in the microseconds, and a log that `fsync`s the incident with the GPS pin that was current when it happened. That's what QNX 8.0 is for. Linux userspace can plot a chart. A Neutrino resource manager *is* the device.
 
+StarPulse QNX uses that to work as a **drive-tested Starlink coverage logger**: at 60 mph a car moves about 6.7 m per 250 ms tick, so the dish reading and the GPS fix have to be sampled on the same deterministic tick, or a signal drop lands on the wrong stretch of road. `/metrics` reports that GPS-to-dish gap as `gps_dish_skew`.
+
 ---
 
 ## Architecture
@@ -226,7 +228,7 @@ cat /dev/starlink
 
 Flags: `--host <ip>` (default `127.0.0.1`), `--port <port>` (default `9200`), `--interval-ms <ms>` (default `500`, range 50–3600000), `--once` (no mount, no root needed).
 
-On a live Mini you should see a real `DishGetStatusResponse` decoded as JSON: `state`, `device_id`, `hardware_version`, `software_version`, `uptime_s`, `pop_ping_latency_ms`, `pop_ping_drop_rate`, downlink/uplink throughput, boresight, SNR flags, `obstruction{...}`, `outage{...}`, `gps{...}`, `alerts[]`, plus `poll_latency_us` measured on QNX. This project's Mini identified as `mini1_panda_prod2` on firmware `2026.11.12.mr91205` (later also `2026.11.22.cr91938.1`). Current firmware often nests obstruction/GPS and **omits** the legacy 12-wedge arrays (`wedge_fraction_obstructed` / `wedge_abs_fraction_obstructed`, proto fields 2 and 3, now `reserved`). When the dish does not send them, we omit them — we never fill twelve zeros. The Pixel app no longer draws a 12-wedge radar; it shows live `fraction_obstructed` in telemetry and a drive-incident / outage-area log instead.
+On a live Mini you should see a real `DishGetStatusResponse` decoded as JSON: `state`, `device_id`, `hardware_version`, `software_version`, `uptime_s`, `pop_ping_latency_ms`, `pop_ping_drop_rate`, downlink/uplink throughput, boresight, SNR flags, `obstruction{...}`, `outage{...}`, `gps{...}`, `alerts[]`, plus `poll_latency_us` measured on QNX. This project's Mini identified as `mini1_panda_prod2` on firmware `2026.11.12.mr91205` (later also `2026.11.22.cr91938.1`). Current firmware often nests obstruction/GPS and **omits** the legacy 12-wedge arrays (`wedge_fraction_obstructed` / `wedge_abs_fraction_obstructed`, proto fields 2 and 3, now `reserved`). When the dish does not send them, we omit them — we never fill twelve zeros. The Pixel app no longer draws a 12-wedge radar; it shows live `fraction_obstructed` in telemetry and a signal-drop list instead.
 
 ---
 
@@ -328,7 +330,7 @@ Flags: `--http-port` (default `9202`), `--log` (default `/tmp/starpulse_blackbox
 | `GET /starlink` | Latest `/dev/starlink` document, plus top-level copies of nested obstruction / GPS fields the Pixel app reads |
 | `GET /vehicle` | Latest `/dev/vehicle` document |
 | `GET /events` | JSON array of real black-box incidents (latest 50) |
-| `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, link flags, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority` |
+| `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, link flags, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority`, `gps_dish_skew{}` / `vehicle_rx_dish_skew{}` (GPS-fix-to-dish-sample gap on the same tick, ms) |
 | `GET /health` | `{"ok":true,"service":"starpulse_outage_monitor"}` |
 | `GET /`, `GET /index.html` | Embedded Mission Control HUD (`text/html`, from `dashboard/index.html` via `src/outage_monitor/dashboard_html.hpp`) |
 | `GET /capture` | Drive-capture JSONL (`application/x-ndjson`). `404` until the first live tick |
@@ -375,7 +377,7 @@ On first launch:
 
 1. Tap **Start Live Streaming** and allow **Precise** location.
 2. Set **QNX bridge host IP** to the laptop's Wi-Fi IPv4 (`ipconfig`), then **Save**.
-3. The Camry-style monochrome 0–140 MPH speedometer is driven by real GPS + IMU fusion; it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives. The live route trail, incident / outage-area log, and Hybrid Outage Engine (Gemini Nano on-device in a dead zone, cloud only when online) use the same real frames. Incidents are appended to `filesDir/starpulse_incidents.jsonl`. After a drive, **Generate Black Box Report** writes a PDF and JSON to `Downloads/StarPulse` from QNX `/capture` / `/events` when reachable, otherwise from the phone session, labeled by source.
+3. The Camry-style monochrome 0–140 MPH speedometer is driven by real GPS + IMU fusion; it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives. The live route trail, the **Signal drops** list (road name, time, metric, duration, obstruction %), and the Hybrid Outage Engine (Gemini Nano on-device in a dead zone, cloud only when online) use the same real frames. Incidents are appended to `filesDir/starpulse_incidents.jsonl`. After you stop a recording, **Generate Report** writes the **StarPulse QNX Drive Report** (PDF + JSON) to `Downloads/StarPulse` for that session, start to stop: a route map with a Florida inset and the worst 0.5-mile section in blue, plain-language findings, the score formula, what to check on the next drive, where to test next, and the last known position. It prefers QNX `/capture`, `/events` and `/metrics` when reachable and falls back to the phone's session, labeled by source. Road names come from OpenStreetMap Nominatim (1 request/s, cached; `scripts/geocode.py` is the matching laptop helper).
 
 ### What a real road test looks like
 

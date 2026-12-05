@@ -17,13 +17,14 @@ data class SavedReport(
     val jsonDisplayName: String,
 )
 
-object BlackBoxReportStore {
+/** Saves the Drive Report as PDF + JSON in Downloads/StarPulse and builds the share sheet. */
+object DriveReportStore {
 
-    fun save(context: Context, report: BlackBoxReport, stampMs: Long = report.generatedAtMs): SavedReport {
+    fun save(context: Context, report: DriveReport, tiles: TileSource?, stampMs: Long = report.generatedAtMs): SavedReport {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(stampMs))
-        val pdfName = "StarPulse_BlackBox_$stamp.pdf"
-        val jsonName = "StarPulse_BlackBox_$stamp.json"
-        val pdfBytes = BlackBoxReportRenderer.renderPdf(report)
+        val pdfName = "StarPulse_DriveReport_$stamp.pdf"
+        val jsonName = "StarPulse_DriveReport_$stamp.json"
+        val pdfBytes = DriveReportRenderer.renderPdf(report, tiles)
         val jsonBytes = report.toJson().toString(2).toByteArray(Charsets.UTF_8)
         val pdfUri = write(context, pdfName, "application/pdf", pdfBytes)
         val jsonUri = write(context, jsonName, "application/json", jsonBytes)
@@ -34,11 +35,11 @@ object BlackBoxReportStore {
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, pdfUri)
-            putExtra(Intent.EXTRA_SUBJECT, "StarPulse Black Box Report")
-            putExtra(Intent.EXTRA_TEXT, BlackBoxReport.DISCLAIMER)
+            putExtra(Intent.EXTRA_SUBJECT, DriveReport.TITLE)
+            putExtra(Intent.EXTRA_TEXT, DriveReport.FOOTER)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        return Intent.createChooser(send, "Share Black Box Report").apply {
+        return Intent.createChooser(send, "Share Drive Report").apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

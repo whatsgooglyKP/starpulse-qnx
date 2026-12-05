@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -67,6 +68,10 @@ import android.content.ActivityNotFoundException
 import com.starpulse.qnx.ReportUiState
 import com.starpulse.qnx.StarPulseViewModel
 import com.starpulse.qnx.report.BlackBoxParsers
+import com.starpulse.qnx.report.DriveRules
+import com.starpulse.qnx.report.DropMetric
+import com.starpulse.qnx.report.NominatimRoadNamer
+import com.starpulse.qnx.report.SignalDrop
 import kotlinx.coroutines.delay
 import com.starpulse.qnx.ai.GeminiNanoClient
 import com.starpulse.qnx.ai.HybridOutageEngine
@@ -103,6 +108,8 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
     val routeLog by vm.engine.lastRouteLog.collectAsStateWithLifecycle()
     val sessionHasData by vm.sessionRecorder.hasData.collectAsStateWithLifecycle()
     val reportState by vm.reportState.collectAsStateWithLifecycle()
+    val session by vm.session.collectAsStateWithLifecycle()
+    val signalDrops by vm.signalDrops.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val hasReportData = sessionHasData || route.points.isNotEmpty() || incidents.isNotEmpty()
 
@@ -172,7 +179,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         }
         item { PhoneReadoutsCard(streaming, vehicle, phoneCardTitle(context.contentResolver)) }
         item { DishMetricsCard(streaming, starlink) }
-        item { DriveLogCard(incidents) }
+        item { SignalDropsCard(signalDrops, streaming, vm::roadNameFor) }
         item { RouteTrailCard(trail = route, vehicle = vehicle, incidents = incidents, onClear = vm::clearRoute) }
         item { VehicleCard(streaming, vehicle) }
         item {
@@ -188,11 +195,12 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
             )
         }
         item {
-            BlackBoxReportCard(
+            DriveReportCard(
                 hasData = hasReportData,
                 streaming = streaming,
+                sessionStopped = session?.stopMs != null,
                 state = reportState,
-                onGenerate = vm::generateBlackBoxReport,
+                onGenerate = vm::generateReport,
                 onShare = { uri ->
                     try {
                         context.startActivity(vm.shareReport(uri))
@@ -225,7 +233,7 @@ private fun Header(
             fontWeight = FontWeight.Black,
         )
         Text(
-            "Outage & Road-Event Black Box",
+            "Drive-tested Starlink coverage logger",
             color = HudColors.TextPrimary,
             fontSize = 16.sp,
             fontWeight = FontWeight.SemiBold,
@@ -259,7 +267,7 @@ private fun Header(
             color = if (cloudReady) HudColors.Violet else HudColors.Cyan,
         )
         if (outageActive) {
-            StatusPill(label = "OUTAGE", value = "black box recording", color = HudColors.Red)
+            StatusPill(label = "SIGNAL DROP", value = "logging place + time", color = HudColors.Red)
         }
     }
 }
@@ -614,7 +622,7 @@ private fun AiRoutingCard(
     incidentCount: Int,
     incidentsPath: String,
 ) {
-    HudCard(title = "Hybrid AI Routing & Incident Black Box") {
+    HudCard(title = "Hybrid AI routing & live incident log") {
         MonoLine("Phone internet", if (online) "validated" else "offline / dead zone")
         MonoLine("Cloud API key", if (cloudKeySet) "configured" else "not set → on-device")
         MonoLine("Gemini Nano (AICore)", nanoAvailability.name)
@@ -642,26 +650,41 @@ private fun AiRoutingCard(
 }
 
 @Composable
-private fun DriveLogCard(incidents: List<OutageIncident>) {
-    val rows = remember(incidents) { BlackBoxParsers.incidentsFromPhone(incidents) }
-    val areaCount = rows.count { BlackBoxParsers.isLinkLost(it.type) }
-    HudCard(title = "Drive incidents & outage areas") {
+private fun SignalDropsCard(
+    drops: List<SignalDrop>,
+    streaming: Boolean,
+    roadNameFor: suspend (Double, Double) -> String?,
+) {
+    // Road names are looked up after the recording stops (Nominatim, 1 request/s, cached).
+    val names = remember { mutableStateMapOf<String, String>() }
+    LaunchedEffect(drops, streaming) {
+        if (streaming) return@LaunchedEffect
+        drops.take(MAX_NAMED_DROPS).forEach { d ->
+            val lat = d.latitude ?: return@forEach
+            val lon = d.longitude ?: return@forEach
+            val k = NominatimRoadNamer.key(lat, lon)
+            if (k !in names) roadNameFor(lat, lon)?.let { names[k] = it }
+        }
+    }
+    val links = drops.count { it.metric == DropMetric.LINK }
+    HudCard(title = "Signal drops this session") {
         Text(
-            "Drive incidents: ${incidents.size}  ·  Outage areas: $areaCount",
+            "Signal drops: ${drops.size}  ·  Dish disconnects: $links",
             color = Color.White,
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold,
         )
         Text(
-            "Outage areas are stretches where the Starlink link was lost. Times, speeds and coordinates come from the live incident log.",
+            "Each drop is pinned to the place and time it happened, from the same dish + GPS sample. " +
+                "Road names appear after you stop recording.",
             color = HudColors.TextMuted,
             fontSize = 12.sp,
             modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
         )
-        if (incidents.isEmpty()) {
+        if (drops.isEmpty()) {
             Text(
-                "No outages logged yet. The black box fires automatically on a real Starlink " +
-                    "link loss, obstruction, ≥25% ping drop or ≥150 ms latency.",
+                "No signal drops yet. A drop is logged when the dish disconnects, ping reaches 150 ms, " +
+                    "packet loss reaches 25%, or the sky view is blocked.",
                 color = HudColors.TextMuted,
                 fontSize = 13.sp,
             )
@@ -674,11 +697,15 @@ private fun DriveLogCard(incidents: List<OutageIncident>) {
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    rows.forEachIndexed { index, inc ->
+                    drops.forEachIndexed { index, d ->
                         if (index > 0) {
                             HorizontalDivider(color = HudColors.PanelBorder, modifier = Modifier.padding(vertical = 6.dp))
                         }
-                        DriveLogRow(inc)
+                        val place = if (d.latitude != null && d.longitude != null)
+                            names[NominatimRoadNamer.key(d.latitude, d.longitude)]
+                                ?: BlackBoxParsers.formatCoord(d.latitude, d.longitude)
+                        else "no GPS fix"
+                        SignalDropRow(d, place)
                     }
                 }
             }
@@ -687,29 +714,29 @@ private fun DriveLogCard(incidents: List<OutageIncident>) {
 }
 
 @Composable
-private fun DriveLogRow(inc: com.starpulse.qnx.report.IncidentLine) {
-    val loc = if (inc.latitude != null && inc.longitude != null)
-        BlackBoxParsers.formatCoord(inc.latitude, inc.longitude) else "no GPS fix"
-    val mph = inc.speedMph?.let { String.format(Locale.US, "%.0f mph", it) } ?: DASH
+private fun SignalDropRow(d: SignalDrop, place: String) {
+    val dur = d.durationMs?.let { DriveRules.formatSeconds(it) } ?: DASH
+    val peak = when (d.metric) {
+        DropMetric.PING -> d.peakValue?.let { String.format(Locale.US, "%.0f ms", it) }
+        DropMetric.LOSS -> d.peakValue?.let { DriveRules.pct(it) + " loss" }
+        else -> null
+    }
+    val obst = d.obstructionPct?.let { "obstruction " + DriveRules.pct(it) } ?: "obstruction $DASH"
     Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                localTime(inc.timeMs),
+                localTime(d.startMs),
                 color = Color.White,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp,
             )
             Spacer(Modifier.width(8.dp))
-            Text(
-                inc.type,
-                color = HudColors.Cyan,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            Text(d.metric.label, color = HudColors.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold)
         }
+        Text(place, color = Color.White, fontSize = 12.sp)
         Text(
-            "Duration " + BlackBoxParsers.formatDuration(inc.durationMs) + "  ·  " + mph + "  ·  " + loc,
+            listOfNotNull("Duration $dur", peak, obst).joinToString("  ·  "),
             color = HudColors.TextMuted,
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
@@ -718,18 +745,20 @@ private fun DriveLogRow(inc: com.starpulse.qnx.report.IncidentLine) {
 }
 
 @Composable
-private fun BlackBoxReportCard(
+private fun DriveReportCard(
     hasData: Boolean,
     streaming: Boolean,
+    sessionStopped: Boolean,
     state: ReportUiState,
     onGenerate: () -> Unit,
     onShare: (android.net.Uri) -> Unit,
 ) {
-    val enabled = hasData && state !is ReportUiState.Generating
-    HudCard(title = "Black Box Report") {
+    val enabled = !streaming && sessionStopped && state !is ReportUiState.Generating
+    HudCard(title = "Drive Report") {
         Text(
-            "Builds an informational drive record from the QNX outage_monitor capture when it is reachable, " +
-                "otherwise from this phone's session. It can help review where a link dropped; it is not an emergency or rescue service.",
+            "After you stop recording, builds a report for that drive, start to stop: a map of the route with the " +
+                "section that needs the most attention, plain-language findings, what to check on your next drive " +
+                "and where to test next. Uses the QNX outage_monitor capture when reachable, otherwise this phone's log.",
             color = HudColors.TextMuted,
             fontSize = 12.sp,
         )
@@ -748,7 +777,7 @@ private fun BlackBoxReportCard(
             Text(
                 when (state) {
                     is ReportUiState.Generating -> "Generating report…"
-                    else -> "Generate Black Box Report"
+                    else -> "Generate Report"
                 },
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
@@ -756,12 +785,13 @@ private fun BlackBoxReportCard(
         }
         Spacer(Modifier.height(8.dp))
         val status = when {
-            !hasData -> "Start a drive to generate a report"
-            state is ReportUiState.Generating -> "Assembling real QNX and Pixel session data…"
+            streaming -> "Recording. Stop streaming to generate the report for this drive."
+            !sessionStopped -> "Start and stop a recording to generate its report."
+            state is ReportUiState.Generating -> "Reading the QNX capture, naming roads and drawing the map…"
             state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}"
             state is ReportUiState.Failed -> state.message
-            streaming && hasData -> "Session data is on the phone. You can generate now, or stop streaming first."
-            else -> "Ready to generate a report from the current session."
+            !hasData -> "No phone data in this session; the report will use the QNX capture if it is reachable."
+            else -> "Ready: the report covers your last recording, start to stop."
         }
         Text(status, color = HudColors.TextMuted, fontSize = 12.sp)
         if (state is ReportUiState.Saved) {
@@ -776,7 +806,7 @@ private fun BlackBoxReportCard(
             }
         }
         Text(
-            "Informational drive record — not an emergency or rescue service.",
+            "Informational drive record — not an emergency or rescue service. Map data © OpenStreetMap contributors.",
             color = HudColors.TextMuted,
             fontSize = 10.sp,
             modifier = Modifier.padding(top = 8.dp),
@@ -896,3 +926,5 @@ private fun PhoneAndDishReadoutsPreview() {
         }
     }
 }
+
+private const val MAX_NAMED_DROPS = 12

@@ -41,6 +41,9 @@ data class ParsedMetrics(
     val tickCount: Long?,
     val schedPolicy: String?,
     val schedPriority: Int?,
+    val gpsSkewP50Ms: Double? = null,
+    val gpsSkewP95Ms: Double? = null,
+    val gpsSkewSamples: Long? = null,
 )
 
 object BlackBoxParsers {
@@ -120,6 +123,9 @@ object BlackBoxParsers {
                 tickCount = optLong(o, "tick_count"),
                 schedPolicy = if (o.has("sched_policy") && !o.isNull("sched_policy")) o.optString("sched_policy") else null,
                 schedPriority = if (o.has("sched_priority") && !o.isNull("sched_priority")) o.optInt("sched_priority") else null,
+                gpsSkewP50Ms = o.optJSONObject("gps_dish_skew")?.let { optDouble(it, "p50_ms") },
+                gpsSkewP95Ms = o.optJSONObject("gps_dish_skew")?.let { optDouble(it, "p95_ms") },
+                gpsSkewSamples = o.optJSONObject("gps_dish_skew")?.let { optLong(it, "samples") },
             )
         }.getOrNull()
     }
@@ -316,6 +322,9 @@ object BlackBoxParsers {
 
     private fun optFloat(o: JSONObject, key: String): Float? =
         if (o.has(key) && !o.isNull(key)) o.optDouble(key).takeIf { !it.isNaN() }?.toFloat() else null
+
+    private fun optDouble(o: JSONObject, key: String): Double? =
+        if (o.has(key) && !o.isNull(key)) o.optDouble(key).takeIf { !it.isNaN() } else null
 
     private fun optLong(o: JSONObject, key: String): Long? =
         if (o.has(key) && !o.isNull(key)) o.optLong(key) else null

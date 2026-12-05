@@ -192,6 +192,9 @@ object BlackBoxReportBuilder {
             tickCount = metrics?.tickCount,
             schedPolicy = metrics?.schedPolicy,
             schedPriority = metrics?.schedPriority,
+            gpsSkewP50Ms = metrics?.gpsSkewP50Ms,
+            gpsSkewP95Ms = metrics?.gpsSkewP95Ms,
+            gpsSkewSamples = metrics?.gpsSkewSamples,
         )
         // If QNX metrics did not provide a period, surface the phone poller interval only as a note.
         val finalQnx = if (qnx.pollIntervalMs != null) qnx else qnx.copy(

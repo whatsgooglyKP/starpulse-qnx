@@ -8,9 +8,15 @@ import com.starpulse.qnx.ai.HybridOutageEngine
 import com.starpulse.qnx.data.SettingsStore
 import com.starpulse.qnx.data.StarPulseSettings
 import com.starpulse.qnx.network.QnxStarlinkClient
+import com.starpulse.qnx.report.BlackBoxParsers
 import com.starpulse.qnx.report.BlackBoxReportBuilder
-import com.starpulse.qnx.report.BlackBoxReportStore
+import com.starpulse.qnx.report.DriveAnalysis
+import com.starpulse.qnx.report.DriveReportBuilder
+import com.starpulse.qnx.report.DriveReportStore
+import com.starpulse.qnx.report.NominatimRoadNamer
+import com.starpulse.qnx.report.OsmTileSource
 import com.starpulse.qnx.report.QnxCaptureClient
+import com.starpulse.qnx.report.SignalDrop
 import com.starpulse.qnx.report.RemoteCapture
 import com.starpulse.qnx.report.SessionRecorder
 import com.starpulse.qnx.route.RoutePoint
@@ -22,8 +28,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import kotlinx.coroutines.withContext
 
 sealed class ReportUiState {
@@ -32,6 +41,9 @@ sealed class ReportUiState {
     data class Saved(val pdfName: String, val jsonName: String, val pdfUri: Uri) : ReportUiState()
     data class Failed(val message: String) : ReportUiState()
 }
+
+/** One recording session: Start Streaming to Stop Streaming. */
+data class RecordingSession(val startMs: Long, val stopMs: Long?)
 
 /** Wires the real-hardware streamers, the QNX poller and the hybrid AI engine together. */
 class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
@@ -59,7 +71,19 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
     private val _reportState = MutableStateFlow<ReportUiState>(ReportUiState.Idle)
     val reportState: StateFlow<ReportUiState> = _reportState.asStateFlow()
 
+    private val _session = MutableStateFlow<RecordingSession?>(null)
+    /** The current or most recent recording session; the Drive Report covers exactly this window. */
+    val session: StateFlow<RecordingSession?> = _session.asStateFlow()
+
+    private val _signalDrops = MutableStateFlow<List<SignalDrop>>(emptyList())
+    /** Signal drops detected from this session's real dish + GPS samples (refreshed every 2 s). */
+    val signalDrops: StateFlow<List<SignalDrop>> = _signalDrops.asStateFlow()
+
+    private val roadNamer by lazy { NominatimRoadNamer(File(app.filesDir, "geocode_cache.json")) }
+    private val tileSource by lazy { OsmTileSource(File(app.cacheDir, "osm_tiles")) }
+
     private var recordJob: Job? = null
+    private var dropsJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -95,11 +119,33 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         starlinkClient.start(host)
         engine.watch(starlinkClient.snapshot)
         _streaming.value = true
+        _session.value = RecordingSession(startMs = System.currentTimeMillis(), stopMs = null)
+        _signalDrops.value = emptyList()
+        _reportState.value = ReportUiState.Idle
         recordJob?.cancel()
         recordJob = viewModelScope.launch {
             combine(starlinkClient.snapshot, vehicleStreamer.snapshot) { sl, v -> sl to v }
                 .collect { (sl, v) -> sessionRecorder.record(sl, v) }
         }
+        dropsJob?.cancel()
+        dropsJob = viewModelScope.launch(Dispatchers.Default) {
+            while (isActive) {
+                refreshSignalDrops()
+                delay(2_000)
+            }
+        }
+    }
+
+    private fun refreshSignalDrops() {
+        val s = _session.value ?: return
+        val end = s.stopMs ?: Long.MAX_VALUE
+        val samples = sessionRecorder.snapshot().filter { it.timestampMs >= s.startMs && it.timestampMs <= end }
+        val drops = if (samples.isNotEmpty()) {
+            DriveAnalysis.detectDrops(BlackBoxParsers.ticksFromPhone(samples))
+        } else {
+            DriveAnalysis.dropsFromIncidents(engine.incidents.value.filter { it.timestampUtcMs >= s.startMs && it.timestampUtcMs <= end })
+        }
+        _signalDrops.value = drops
     }
 
     fun stopStreaming() {
@@ -107,6 +153,10 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         // Stop recording and the engine first so "stream stopped" is never logged as a Starlink outage.
         recordJob?.cancel()
         recordJob = null
+        dropsJob?.cancel()
+        dropsJob = null
+        _session.update { it?.copy(stopMs = System.currentTimeMillis()) }
+        viewModelScope.launch(Dispatchers.Default) { refreshSignalDrops() }
         engine.stopWatching()
         starlinkClient.stop()
         vehicleStreamer.stop()
@@ -124,20 +174,26 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun generateBlackBoxReport() {
+    /** Builds the Drive Report for the last finished recording session (start to stop). */
+    fun generateReport() {
         if (_reportState.value is ReportUiState.Generating) return
+        val session = _session.value
+        if (session?.stopMs == null) {
+            _reportState.value = ReportUiState.Failed("Stop the recording to generate its report")
+            return
+        }
         val app = getApplication<Application>()
         val host = hostOrNull()
         val samples = sessionRecorder.snapshot()
         val trail = _route.value
         val incidents = engine.incidents.value
         if (!BlackBoxReportBuilder.hasReportableData(
-                phoneSamples = samples,
-                trail = trail,
-                phoneIncidents = incidents,
-            )
+                phoneSamples = samples.filter { it.timestampMs >= session.startMs && it.timestampMs <= session.stopMs },
+                trail = trail.copy(points = trail.points.filter { it.timestampMs >= session.startMs }),
+                phoneIncidents = incidents.filter { it.timestampUtcMs >= session.startMs },
+            ) && host == null
         ) {
-            _reportState.value = ReportUiState.Failed("Start a drive to generate a report")
+            _reportState.value = ReportUiState.Failed("No data was recorded in this session")
             return
         }
         _reportState.value = ReportUiState.Generating
@@ -146,16 +202,20 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
                 val remote = withContext(Dispatchers.IO) {
                     if (host != null) QnxCaptureClient.fetch(host) else RemoteCapture()
                 }
-                val report = withContext(Dispatchers.Default) {
-                    BlackBoxReportBuilder.build(
+                val report = withContext(Dispatchers.IO) {
+                    roadNamer.resetBudget()
+                    DriveReportBuilder.build(
                         generatedAtMs = System.currentTimeMillis(),
+                        sessionStartMs = session.startMs,
+                        sessionEndMs = session.stopMs,
                         remote = remote,
                         phoneSamples = samples,
                         trail = trail,
                         phoneIncidents = incidents,
+                        roadNamer = roadNamer,
                     )
                 }
-                val saved = withContext(Dispatchers.IO) { BlackBoxReportStore.save(app, report) }
+                val saved = withContext(Dispatchers.IO) { DriveReportStore.save(app, report, tileSource) }
                 _reportState.value = ReportUiState.Saved(saved.pdfDisplayName, saved.jsonDisplayName, saved.pdfUri)
             } catch (t: Throwable) {
                 _reportState.value = ReportUiState.Failed(t.message ?: t.javaClass.simpleName)
@@ -163,7 +223,11 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun shareReport(uri: Uri) = BlackBoxReportStore.shareIntent(uri)
+    /** Road name for a drop pin in the live list (cached; null until looked up or offline). */
+    suspend fun roadNameFor(lat: Double, lon: Double): String? =
+        withContext(Dispatchers.IO) { roadNamer.roadName(lat, lon) }
+
+    fun shareReport(uri: Uri) = DriveReportStore.shareIntent(uri)
 
     override fun onCleared() {
         stopStreaming()

@@ -32,7 +32,8 @@
 //                  nested obstruction fields the Pixel app reads)
 //   GET /vehicle   latest /dev/vehicle JSON
 //   GET /events    JSON array of real black-box incidents (latest 50)
-//   GET /metrics   tick_count, p50_us/p95_us/max_us jitter, link states, ...
+//   GET /metrics   tick_count, p50_us/p95_us/max_us jitter, link states,
+//                  gps_dish_skew (GPS fix vs dish sample gap on the same tick), ...
 //   GET /health    {"ok":true,"service":"starpulse_outage_monitor"}
 //   GET /, /index.html   embedded StarPulse Mission Control HUD (text/html),
 //                  polls the endpoints above from the browser
@@ -177,6 +178,13 @@ struct Shared {
     std::uint64_t capture_bytes = 0;   // bytes committed to the current capture file
     std::uint64_t capture_lines = 0;   // live ticks recorded since start
     std::uint64_t capture_errors = 0;
+    // GPS-to-dish sample skew on the same tick, in microseconds (|a - b|).
+    std::vector<double> gps_skew_us;      // vehicle fix_utc_ms vs starlink polled_at_unix_ms
+    std::vector<double> rx_skew_us;       // vehicle received_at_unix_ms vs polled_at_unix_ms (QNX clock)
+    std::size_t gps_skew_next = 0;
+    std::size_t rx_skew_next = 0;
+    double gps_skew_last_ms = 0.0;
+    bool gps_skew_has_last = false;
 };
 
 pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -547,6 +555,22 @@ tmg::Stats stats_of(const std::vector<double>& ring) {
     return c.compute();
 }
 
+std::string skew_json(const tmg::Stats& st, const char* basis, bool has_last, double last_ms) {
+    std::string o = "{\"basis\":";
+    js::append_escaped(o, basis);
+    o += ",\"samples\":" + js::num_u64(st.count);
+    if (st.count == 0) {
+        o += ",\"p50_ms\":null,\"p95_ms\":null,\"max_ms\":null";
+    } else {
+        o += ",\"p50_ms\":" + js::num(st.p50_us / 1000.0);
+        o += ",\"p95_ms\":" + js::num(st.p95_us / 1000.0);
+        o += ",\"max_ms\":" + js::num(st.max_us / 1000.0);
+    }
+    o += has_last ? ",\"last_signed_ms\":" + js::num(last_ms) : std::string(",\"last_signed_ms\":null");
+    o += "}";
+    return o;
+}
+
 std::string metrics_json() {
     pthread_mutex_lock(&g_mutex);
     const tmg::Stats j = stats_of(g_shared.jitter_us);
@@ -582,6 +606,14 @@ std::string metrics_json() {
     o += ",\"chid\":" + std::to_string(s.chid);
     o += ",\"cycles_per_sec\":" + js::num_u64(tmg::cycles_per_sec());
     o += ",\"uptime_s\":" + js::num(static_cast<double>(mono_ns() - g_start_mono_ns) / 1e9);
+    // Time gap between the GPS fix and the dish sample read on the same 250 ms tick.
+    // Only ticks where both devices were live and both timestamps were present count.
+    o += ",\"gps_dish_skew\":" + skew_json(stats_of(s.gps_skew_us),
+                                            "vehicle fix_utc_ms vs starlink polled_at_unix_ms",
+                                            s.gps_skew_has_last, s.gps_skew_last_ms);
+    o += ",\"vehicle_rx_dish_skew\":" + skew_json(stats_of(s.rx_skew_us),
+                                                  "vehicle received_at_unix_ms vs starlink polled_at_unix_ms (QNX clock)",
+                                                  false, 0.0);
     o += "}";
     pthread_mutex_unlock(&g_mutex);
     return o;
@@ -1018,11 +1050,24 @@ int main(int argc, char** argv) {
         const VehicleView vv = veh_ok ? view_vehicle(veh_root) : VehicleView{};
         const std::string served_dish = dish_ok ? flatten_starlink(dish_doc, dish_root) : dish_doc;
 
+        // Same-tick GPS-to-dish skew: both timestamps come from the documents read above.
+        double dish_ms = 0.0, fix_ms = 0.0, rx_ms = 0.0;
+        const bool both_live = dv.readable && dv.connected && vv.readable && vv.connected;
+        const bool has_dish_t = both_live && js::get_number(dish_root.get("polled_at_unix_ms"), dish_ms);
+        const bool has_fix_t = has_dish_t && js::get_number(veh_root.get("fix_utc_ms"), fix_ms) && fix_ms > 0.0;
+        const bool has_rx_t = has_dish_t && js::get_number(veh_root.get("received_at_unix_ms"), rx_ms) && rx_ms > 0.0;
+
         pthread_mutex_lock(&g_mutex);
         g_shared.starlink_doc = served_dish;
         g_shared.vehicle_doc = veh_doc;
         g_shared.starlink_connected = dv.readable && dv.connected;
         g_shared.vehicle_connected = vv.readable && vv.connected;
+        if (has_fix_t) {
+            ring_push(g_shared.gps_skew_us, g_shared.gps_skew_next, std::fabs(dish_ms - fix_ms) * 1000.0);
+            g_shared.gps_skew_last_ms = dish_ms - fix_ms;
+            g_shared.gps_skew_has_last = true;
+        }
+        if (has_rx_t) ring_push(g_shared.rx_skew_us, g_shared.rx_skew_next, std::fabs(dish_ms - rx_ms) * 1000.0);
         pthread_mutex_unlock(&g_mutex);
 
         detect(t, dv, vv, dish_doc, veh_doc);

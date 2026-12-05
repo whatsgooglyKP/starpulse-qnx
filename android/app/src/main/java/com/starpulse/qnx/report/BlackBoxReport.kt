@@ -76,6 +76,9 @@ data class QnxStats(
     val tickCount: Long? = null,
     val schedPolicy: String? = null,
     val schedPriority: Int? = null,
+    val gpsSkewP50Ms: Double? = null,
+    val gpsSkewP95Ms: Double? = null,
+    val gpsSkewSamples: Long? = null,
 )
 
 /**
@@ -162,6 +165,9 @@ data class BlackBoxReport(
             put("tick_count", qnx.tickCount ?: JSONObject.NULL)
             put("sched_policy", qnx.schedPolicy ?: JSONObject.NULL)
             put("sched_priority", qnx.schedPriority ?: JSONObject.NULL)
+            put("gps_dish_skew_p50_ms", qnx.gpsSkewP50Ms ?: JSONObject.NULL)
+            put("gps_dish_skew_p95_ms", qnx.gpsSkewP95Ms ?: JSONObject.NULL)
+            put("gps_dish_skew_samples", qnx.gpsSkewSamples ?: JSONObject.NULL)
         })
     }
 

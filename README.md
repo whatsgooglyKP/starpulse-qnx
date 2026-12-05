@@ -1,8 +1,18 @@
 # StarPulse QNX
 
-Deterministic Software-Defined Vehicle black-box for the **QNX Global Hackathon 2026** — Automotive & Mobility track.
+A drive-tested **Starlink coverage logger** for the **QNX Global Hackathon 2026** — Automotive & Mobility track.
 
-StarPulse QNX runs a C++17 microkernel stack on **QNX SDP 8.0** that fuses live **Starlink Mini** dish diagnostics with **Pixel 10** vehicle motion, logs a zero-loss ring buffer through dead zones, and measures real scheduling jitter in microseconds. No synthetic, mock, or seed telemetry — every number comes from live hardware or a later replay of a real capture.
+StarPulse QNX runs a C++17 microkernel stack on **QNX SDP 8.0** that fuses live **Starlink Mini** dish diagnostics with a phone's GPS and motion sensors (tested with a Pixel 10 in a 2017 Nissan Murano). On every trip the driver sees speed and connection quality live, and every signal drop or degradation is pinned to the place and time it happened. No synthetic, mock, or seed telemetry — every number comes from live hardware or a later replay of a real capture.
+
+## What it's for
+
+- **During a drive:** live speed, ping, packet loss, obstruction and link state, plus a running list of **signal drops** (road name, time, which metric went out, up or down, how long, obstruction %).
+- **After a drive:** one tap on **Generate Report** builds a one-to-two-page **StarPulse QNX Drive Report** (PDF + JSON) for that recording, start to stop: a map of the route with a Florida inset, the section that needs the most attention highlighted in blue, plain-language findings, what to check on the next drive, and where to test next. Every sentence is built by rules from measured values; the score is shown in one line (`3 × s disconnected + 1 × s ping ≥ 150 ms + 1 × s loss ≥ 25% + 0.5 × avg obstruction %` per 0.5-mile window).
+- **Over many drives:** the drop records add up to ground-truth data on where mobile Starlink struggles. Our test ground is Central Florida, where hurricanes make connectivity matter. The idea we'd like to put to Starlink / SpaceX is to use data like this to choose candidate sites for pre-placed emergency-access points. That is a **proposal only** — the app does not claim any such service exists, and drive data cannot steer satellites; it can only show where drops cluster.
+
+**Why QNX:** `outage_monitor` reads the dish (`/dev/starlink`) and the phone's GPS (`/dev/vehicle`) on the same 250 ms `SCHED_FIFO` priority-18 tick. At 60 mph a car covers about 6.7 m per tick, so a late or jittery tick puts a drop on the wrong stretch of road. `/metrics` reports the scheduling jitter and the GPS-to-dish sample gap (`gps_dish_skew`) so you can check the pins instead of trusting them.
+
+Road names come from OpenStreetMap Nominatim (max 1 request/s, identifying User-Agent, local cache, drop and segment points only), and report maps use OpenStreetMap tiles with a disk cache. Map data © OpenStreetMap contributors. The Florida inset outline is from Natural Earth (public domain).
 
 ## Codelab / Tutorial
 
@@ -172,7 +182,7 @@ Each incident becomes one JSONL line that is appended and `fsync`'d to the black
 | `GET /starlink` | The latest `/dev/starlink` document, plus verbatim top-level copies of `obstruction.currently_obstructed`, `fraction_obstructed`, `valid_s`, `time_obstructed`, `wedge_*`, and `gps.gps_sats` for the Pixel app |
 | `GET /vehicle` | The latest `/dev/vehicle` document |
 | `GET /events` | A JSON array of real black-box incidents (latest 50) |
-| `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, `starlink_connected`, `vehicle_connected`, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority` |
+| `GET /metrics` | `tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` jitter, `loop_latency{}`, `pulses_missed`, `starlink_connected`, `vehicle_connected`, `event_count`, `blackbox_path`, `sched_policy`, `sched_priority`, `gps_dish_skew{p50_ms,p95_ms,max_ms,samples}` (gap between the phone's GPS fix time and the dish sample read on the same tick; counted only when both are live) and `vehicle_rx_dish_skew{...}` (same gap on the QNX clock, using the QNX receive time) |
 | `GET /health` | `{"ok":true,"service":"starpulse_outage_monitor"}` |
 | `GET /`, `GET /index.html` | The embedded **Mission Control dashboard** (`text/html`, from `dashboard/index.html`) |
 | `GET /capture` | Real drive capture JSONL (`/tmp/starpulse_drive_capture.jsonl`, `application/x-ndjson`), one line per 4 Hz tick, written only while `/dev/starlink` or `/dev/vehicle` is live. `404` until the first live tick (`--capture <path>`, `--no-capture`) |

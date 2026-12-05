@@ -25,3 +25,7 @@ local.properties
 *.aab
 *.jks
 *.keystore
+
+# Real drive locations (geocode cache, trip logs): keep local, never commit
+data/
+.env
