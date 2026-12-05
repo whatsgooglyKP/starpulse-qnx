@@ -412,7 +412,7 @@ Everything in this step (and the deploy plus tunnel from Steps 2 to 4) is automa
 7. opens the relay window (`scripts\laptop_relay.py`, including the phone auto-discovery responder on UDP 9203);
 8. waits for `/starlink` to report `"connected":true`, opens <http://127.0.0.1:9202/> and prints the laptop's Starlink Wi-Fi IP.
 
-`scripts\windows\StopStarPulse.bat` undoes it (`-PowerOffVm` also shuts the VM down). The manual commands below remain the fallback and show exactly what the launcher runs.
+`scripts\windows\StopStarPulse.bat` undoes it and shuts the QNX VM down (a clean `shutdown -b -S system` over ssh, then any leftover VirtualBox / QEMU / mkqnximage window). Pass `-KeepVm` to leave the VM running. The manual commands below remain the fallback and show exactly what the launcher runs.
 
 
 The VM lives on the VirtualBox host-only network. The phone lives on the Starlink Wi-Fi. `scripts/laptop_relay.py` (Python 3.8+, zero dependencies) sits on the laptop and forwards bytes **unchanged**:

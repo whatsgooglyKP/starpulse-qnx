@@ -56,7 +56,7 @@ Once the SDP, the VM (`mkqnximage`), VirtualBox, Python 3 and this repo are set 
 1. Join the laptop to the **Starlink Wi-Fi** (the dish only answers once the laptop is on it).
 2. Double-click **`scripts\windows\StartStarPulse.bat`** as your normal user. It loads `qnxsdp-env.bat`, checks the dish at `192.168.100.1:9200`, adds the firewall rules for UDP 9201 / TCP 9202 / UDP 9203 and marks the Wi-Fi Private (one UAC prompt, only if something is missing), starts the QNX VM if needed (`VBoxManage startvm --type headless`, else `mkqnximage --run`), waits for ssh, builds and deploys (always after a fresh VM boot, because `/tmp` is wiped), opens a **tunnel window** that runs `starlink_rm`, `vehicle_rm` and `outage_monitor` and reconnects by itself, opens a **relay window**, waits for the dish to go LIVE, opens <http://127.0.0.1:9202/> and prints the laptop's Starlink Wi-Fi IP.
 3. On the phone (same Wi-Fi), open StarPulse and tap **Start Live Streaming**. Leave the host field blank: the app finds the laptop by UDP broadcast on port 9203. Typing the IP still works as an override.
-4. Afterwards, **`scripts\windows\StopStarPulse.bat`** closes the relay and tunnel and stops the QNX services (`-PowerOffVm` also shuts the VM down).
+4. Afterwards, **`scripts\windows\StopStarPulse.bat`** closes everything: the relay, the tunnel, the QNX services, and the QNX VM. Pass `-KeepVm` to leave the VM running.
 
 Paths default to `C:\Users\pinar\qnx800`, `C:\Users\pinar\qnx-vm` and `192.168.56.101`; override with e.g. `StartStarPulse.bat -SdpDir D:\qnx800 -VmDir D:\qnx-vm`. The manual steps below are the fallback and show what the launcher does.
 

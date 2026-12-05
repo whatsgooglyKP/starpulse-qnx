@@ -8,7 +8,7 @@
     2. checks the laptop can reach the Starlink dish (192.168.100.1:9200)
     3. makes sure the Wi-Fi is a Private network and UDP 9201 / TCP 9202 / UDP 9203
        are allowed in Windows Firewall (one UAC prompt, only if something is missing)
-    4. starts the QNX VM if it is not running (VBoxManage headless, else mkqnximage --run)
+    4. starts the QNX VM if it is not running (VBoxManage headless if a matching VM is registered, else mkqnximage --run in a new window - that path is normal)
     5. waits for ssh on the VM, builds if needed and deploys the binaries
        (/tmp is wiped on every VM boot, so a fresh boot always gets a deploy)
     6. opens the tunnel window: ssh -R 9200 to the dish + starlink_rm, vehicle_rm,
@@ -236,7 +236,7 @@ if ($sshUp) {
         $freshBoot = $true
     }
 } else {
-    Say "4/8 No VirtualBox VM found by name; running mkqnximage --run in a new window ..."
+    Say "4/8 No VirtualBox VM is registered by name or under $VmDir; starting it with mkqnximage --run in a new window (this is normal) ..."
     Start-Process cmd.exe -WorkingDirectory $VmDir -ArgumentList "/k title StarPulse QNX VM & call `"$envBat`" & cd /d `"$VmDir`" & mkqnximage --run"
     $freshBoot = $true
 }
@@ -354,5 +354,6 @@ if ($wifiIp) { Info "Laptop Starlink Wi-Fi IP: $wifiIp" }
 else { Warn "Could not find the laptop's Starlink Wi-Fi IP (is it on the Starlink Wi-Fi?)." }
 Info "Phone: join the same Starlink Wi-Fi, open StarPulse, leave the host blank (it finds the laptop),"
 Info "or type $wifiIp, then tap Start Live Streaming. Generate Report works even after you go offline."
-Info "Stop everything: StopStarPulse.bat"
+Info "When you are done: StopStarPulse.bat  (closes the relay, the tunnel, the QNX services and the VM)."
+Info "To leave the VM running: StopStarPulse.bat -KeepVm"
 exit 0

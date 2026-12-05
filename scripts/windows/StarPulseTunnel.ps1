@@ -22,7 +22,7 @@ while ($true) {
     Write-Host "[tunnel] session ended (exit $code). Reconnecting in 5 s; close this window to stop." -ForegroundColor White
     if ($fails -ge 3) {
         Write-Host "[tunnel] It keeps dropping. Is the VM up (ping $QnxIp)? If ssh says 'remote port forwarding failed'," -ForegroundColor White
-        Write-Host "         an old session still holds port 9200: run StopStarPulse.bat -PowerOffVm, then StartStarPulse.bat." -ForegroundColor White
+        Write-Host "         an old session still holds port 9200: run StopStarPulse.bat, then StartStarPulse.bat." -ForegroundColor White
     }
     Start-Sleep -Seconds 5
 }

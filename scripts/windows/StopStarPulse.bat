@@ -1,5 +1,6 @@
 @echo off
-rem Stops the StarPulse relay, tunnel and QNX services. Add -PowerOffVm to shut the VM down too.
+rem Stops the StarPulse relay, tunnel, QNX services, and the QNX VM.
+rem To leave the VM running:  StopStarPulse.bat -KeepVm
 setlocal
 title StarPulse QNX stop
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0StopStarPulse.ps1" %*
