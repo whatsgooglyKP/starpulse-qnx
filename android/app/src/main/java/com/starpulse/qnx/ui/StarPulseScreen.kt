@@ -1,6 +1,8 @@
 package com.starpulse.qnx.ui
 
 import android.Manifest
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -168,7 +170,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 onToggle = onToggle,
             )
         }
-        item { PhoneReadoutsCard(streaming, vehicle) }
+        item { PhoneReadoutsCard(streaming, vehicle, phoneCardTitle(context.contentResolver)) }
         item { DishMetricsCard(streaming, starlink) }
         item { DriveLogCard(incidents) }
         item { RouteTrailCard(trail = route, vehicle = vehicle, incidents = incidents, onClear = vm::clearRoute) }
@@ -389,10 +391,10 @@ private fun SettingsBar(
 // ---------------------------------------------------------------- telemetry
 
 @Composable
-private fun PhoneReadoutsCard(streaming: Boolean, v: VehicleSnapshot) {
-    HudCard(title = "From your Pixel") {
+private fun PhoneReadoutsCard(streaming: Boolean, v: VehicleSnapshot, title: String) {
+    HudCard(title = title) {
         Text(
-            "GPS speed and IMU G-force from this phone — not from the Starlink dish.",
+            "GPS speed and IMU G-force from this phone, not from the Starlink dish.",
             color = HudColors.TextMuted,
             fontSize = 12.sp,
         )
@@ -830,6 +832,20 @@ private fun fmtUptime(seconds: Long?): String {
     }
 }
 
+/** Reads the phone's user-visible name, then Build.MODEL, else a bare "From your phone". */
+private fun phoneCardTitle(resolver: android.content.ContentResolver): String =
+    formatPhoneCardTitle(
+        Settings.Global.getString(resolver, "device_name"),
+        Build.MODEL,
+    )
+
+/** Pure title formatter so unit tests can cover blank / whitespace fallbacks. */
+internal fun formatPhoneCardTitle(deviceName: String?, model: String?): String {
+    val name = deviceName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: model?.trim()?.takeIf { it.isNotEmpty() }
+    return if (name == null) "From your phone" else "From your phone ($name)"
+}
+
 /**
  * Android Studio / layout preview only. Example values are labeled as such and are
  * never used by the shipped dashboard, which shows dashes until live hardware arrives.
@@ -875,7 +891,7 @@ private fun PhoneAndDishReadoutsPreview() {
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
             )
-            PhoneReadoutsCard(streaming = true, v = previewVehicle)
+            PhoneReadoutsCard(streaming = true, v = previewVehicle, title = "From your phone (Pixel 10)")
             DishMetricsCard(streaming = true, s = previewDish)
         }
     }
