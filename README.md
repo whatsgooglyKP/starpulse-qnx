@@ -49,6 +49,19 @@ flowchart LR
 
 ## Build & run (QNX SDP 8.0 + VirtualBox on Windows)
 
+### Quick start: one double-click (Windows laptop)
+
+Once the SDP, the VM (`mkqnximage`), VirtualBox, Python 3 and this repo are set up, a drive needs no typed commands:
+
+1. Join the laptop to the **Starlink Wi-Fi** (the dish only answers once the laptop is on it).
+2. Double-click **`scripts\windows\StartStarPulse.bat`** as your normal user. It loads `qnxsdp-env.bat`, checks the dish at `192.168.100.1:9200`, adds the firewall rules for UDP 9201 / TCP 9202 / UDP 9203 and marks the Wi-Fi Private (one UAC prompt, only if something is missing), starts the QNX VM if needed (`VBoxManage startvm --type headless`, else `mkqnximage --run`), waits for ssh, builds and deploys (always after a fresh VM boot, because `/tmp` is wiped), opens a **tunnel window** that runs `starlink_rm`, `vehicle_rm` and `outage_monitor` and reconnects by itself, opens a **relay window**, waits for the dish to go LIVE, opens <http://127.0.0.1:9202/> and prints the laptop's Starlink Wi-Fi IP.
+3. On the phone (same Wi-Fi), open StarPulse and tap **Start Live Streaming**. Leave the host field blank: the app finds the laptop by UDP broadcast on port 9203. Typing the IP still works as an override.
+4. Afterwards, **`scripts\windows\StopStarPulse.bat`** closes the relay and tunnel and stops the QNX services (`-PowerOffVm` also shuts the VM down).
+
+Paths default to `C:\Users\pinar\qnx800`, `C:\Users\pinar\qnx-vm` and `192.168.56.101`; override with e.g. `StartStarPulse.bat -SdpDir D:\qnx800 -VmDir D:\qnx-vm`. The manual steps below are the fallback and show what the launcher does.
+
+### Manual steps (fallback)
+
 ### 1. Load the SDP and boot a QNX 8.0 VM
 
 Install [VirtualBox](https://www.virtualbox.org/) and make sure `VBoxManage` is on your `PATH` (default: `C:\Program Files\Oracle\VirtualBox`).
@@ -192,7 +205,7 @@ If a resource manager isn't running, its endpoint returns an explicit `{"connect
 
 ## Pixel 10 ↔ QNX over Wi-Fi: `scripts/laptop_relay.py`
 
-The VM is on the VirtualBox host-only network (`192.168.56.101`), and the phone is on the Starlink Wi-Fi. Run the relay on the laptop (Python 3, no dependencies). In the Pixel app, set the QNX host to the laptop's Wi-Fi IPv4 address (`ipconfig`).
+The VM is on the VirtualBox host-only network (`192.168.56.101`), and the phone is on the Starlink Wi-Fi. Run the relay on the laptop (Python 3, no dependencies), or let `StartStarPulse.bat` start it. The Pixel app finds the relay by itself: it broadcasts `STARPULSE_DISCOVER` to UDP 9203 and the relay answers, so the phone uses the address the reply came from (the laptop's Starlink Wi-Fi IP, never a VirtualBox or Hyper-V adapter). You can still type the laptop's Wi-Fi IPv4 (`python scripts\laptop_relay.py --print-wifi-ip`).
 
 ```bat
 python scripts\laptop_relay.py --qnx-ip 192.168.56.101
@@ -203,7 +216,12 @@ It forwards UDP `0.0.0.0:9201` → `192.168.56.101:9201` (to `vehicle_rm`) and T
 ```bat
 netsh advfirewall firewall add rule name="StarPulse vehicle UDP 9201" dir=in action=allow protocol=UDP localport=9201
 netsh advfirewall firewall add rule name="StarPulse bridge HTTP 9202" dir=in action=allow protocol=TCP localport=9202
+netsh advfirewall firewall add rule name="StarPulse discovery UDP 9203" dir=in action=allow protocol=UDP localport=9203
 ```
+
+### Drive Report works offline
+
+Every recording is also saved on the phone (`filesDir/sessions/session_<start>.jsonl`, appended while recording and flushed every few seconds; the last 5 drives are kept). If the app is closed or killed before **Stop**, the next launch closes that drive at its last saved reading, so **Generate Report** is ready. The button also works while recording: it stops the recording, then builds the report. Without a reachable bridge the app gives `/health` about 2.5 s, then builds the report from the phone's own log; without internet the map is drawn on a lat/lon grid marked "Map tiles unavailable offline" and places are shown as coordinates. The `POST /reports` dashboard row is sent only if the bridge answers, and never blocks the PDF.
 
 ### Mission Control dashboard (`dashboard/index.html`)
 

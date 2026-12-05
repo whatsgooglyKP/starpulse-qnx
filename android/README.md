@@ -76,9 +76,12 @@ adb shell am start -n com.starpulse.qnx/.MainActivity
 If Gradle reports `SDK location not found`, create `android\local.properties` containing
 `sdk.dir=C\:\\Users\\pinar\\AppData\\Local\\Android\\Sdk`. This file is git-ignored.
 
+### Signing: one shared debug key
+Debug builds are signed with `android/keystore/starpulse-debug.jks`, a committed, **public, debug-only** key (passwords `android`, alias `androiddebugkey`; see `android/keystore/README.md`). APKs built in Android Studio, on the command line, or on another machine therefore share one signature and install over each other. Switching to it needs **one** uninstall of any older StarPulse build (`adb uninstall com.starpulse.qnx`), which also clears the app's saved settings and on-phone logs. Never use this key for a release build.
+
 ### 2. First launch
 1. Tap **Start Live Streaming** and allow **Precise** location. The IMU starts right away. GPS shows `Acquiring GPS fix…` until it locks, which is fastest with a view of the sky.
-2. In **QNX bridge host IP**, enter the LAN IP of the machine running the StarPulse bridge (see below), then tap **Save**.
+2. Leave **QNX bridge host IP** blank to have the app find the laptop relay on this Wi-Fi (UDP broadcast to port 9203; `scripts/laptop_relay.py` answers). Or enter the LAN IP of the machine running the StarPulse bridge (see below) and tap **Save**; that override is used first, and the app looks again if it stops answering.
 3. The **Gemini Nano (AICore)** row shows `AVAILABLE`, `DOWNLOADABLE`/`DOWNLOADING` (the app starts the AICore download, so stay on Wi-Fi), or `UNAVAILABLE`. If it says unavailable, update **AICore** and **Private Compute Services** in the Play Store, then reopen the app. Until Nano is ready, on-device briefs use a deterministic template built from the same real incident fields, and they're labelled `On-device template (Nano not ready)`.
 4. Optional: paste an OpenAI (`sk-…`) or Gemini API key. When the phone has validated internet, briefs then go to the cloud with measured latency and token-based cost estimates.
 
@@ -91,10 +94,11 @@ Pixel 10 --UDP 9201--> laptop bridge --> QNX vehicle_rm (/dev/vehicle)
 Pixel 10 <-HTTP 9202-- laptop bridge <-- QNX starlink_rm (/dev/starlink)
 ```
 
-Find the laptop IP with `ipconfig` (Wireless LAN adapter Wi-Fi → IPv4 Address). Then open the Windows firewall from an **Administrator** `cmd`:
+`scripts\windows\StartStarPulse.bat` sets all of this up in one double-click (firewall, VM, tunnel, relay). By hand: the app finds the laptop by itself (UDP broadcast to port 9203), or find the laptop IP with `ipconfig` (Wireless LAN adapter Wi-Fi → IPv4 Address). Then open the Windows firewall from an **Administrator** `cmd`:
 ```bat
 netsh advfirewall firewall add rule name="StarPulse vehicle UDP 9201" dir=in action=allow protocol=UDP localport=9201
-netsh advfirewall firewall add rule name="StarPulse starlink HTTP 9202" dir=in action=allow protocol=TCP localport=9202
+netsh advfirewall firewall add rule name="StarPulse bridge HTTP 9202" dir=in action=allow protocol=TCP localport=9202
+netsh advfirewall firewall add rule name="StarPulse discovery UDP 9203" dir=in action=allow protocol=UDP localport=9203
 ```
 
 ### UDP → `:9201` (one JSON object per datagram, 10 Hz)

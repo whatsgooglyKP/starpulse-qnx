@@ -1,0 +1,358 @@
+<#
+.SYNOPSIS
+  One-click StarPulse QNX bring-up on the Windows laptop.
+
+.DESCRIPTION
+  Double-click StartStarPulse.bat (it runs this script). In order it:
+    1. loads the QNX SDP environment (qnxsdp-env.bat)
+    2. checks the laptop can reach the Starlink dish (192.168.100.1:9200)
+    3. makes sure the Wi-Fi is a Private network and UDP 9201 / TCP 9202 / UDP 9203
+       are allowed in Windows Firewall (one UAC prompt, only if something is missing)
+    4. starts the QNX VM if it is not running (VBoxManage headless, else mkqnximage --run)
+    5. waits for ssh on the VM, builds if needed and deploys the binaries
+       (/tmp is wiped on every VM boot, so a fresh boot always gets a deploy)
+    6. opens the tunnel window: ssh -R 9200 to the dish + starlink_rm, vehicle_rm,
+       outage_monitor on QNX, reconnecting by itself if it drops
+    7. opens the laptop relay window (scripts\laptop_relay.py, incl. phone auto-discovery)
+    8. waits for the dish to show up, opens http://127.0.0.1:9202/ and prints the
+       laptop's Starlink Wi-Fi IP
+  Run it as your normal user (not "Run as administrator").
+
+.EXAMPLE
+  StartStarPulse.bat
+  StartStarPulse.bat -VmWindow -ForceDeploy
+#>
+[CmdletBinding()]
+param(
+    [string]$SdpDir = "C:\Users\pinar\qnx800",
+    [string]$VmDir = "C:\Users\pinar\qnx-vm",
+    [string]$RepoDir = "",
+    [string]$QnxIp = "192.168.56.101",
+    [string]$VmName = "",
+    [switch]$VmWindow,
+    [switch]$ForceDeploy,
+    [switch]$FirewallOnly
+)
+
+$ErrorActionPreference = "Continue"
+$DishIp = "192.168.100.1"
+$DishPort = 9200
+$Bins = @("starlink_rm", "vehicle_rm", "outage_monitor")
+$RuleSpecs = @(
+    @{ Name = "StarPulse vehicle UDP 9201"; Protocol = "UDP"; Port = 9201 },
+    @{ Name = "StarPulse bridge HTTP 9202"; Protocol = "TCP"; Port = 9202 },
+    @{ Name = "StarPulse discovery UDP 9203"; Protocol = "UDP"; Port = 9203 }
+)
+
+function Say([string]$msg) { Write-Host "[StarPulse] $msg" -ForegroundColor Cyan }
+function Info([string]$msg) { Write-Host "            $msg" -ForegroundColor White }
+function Warn([string]$msg) { Write-Host "[StarPulse] !! $msg" -ForegroundColor White -BackgroundColor DarkBlue }
+
+function Get-WifiProfiles {
+    Get-NetConnectionProfile -ErrorAction SilentlyContinue |
+        Where-Object { $_.InterfaceAlias -like "Wi-Fi*" -or $_.InterfaceAlias -like "WLAN*" -or $_.InterfaceAlias -like "Wireless*" }
+}
+
+function Get-MissingRules {
+    $missing = @()
+    foreach ($r in $RuleSpecs) {
+        $existing = Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
+        if (-not $existing) { $missing += $r }
+    }
+    return $missing
+}
+
+# ---------------------------------------------------------------- elevated pass (UAC)
+if ($FirewallOnly) {
+    foreach ($r in $RuleSpecs) {
+        if (-not (Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow `
+                -Protocol $r.Protocol -LocalPort $r.Port -Profile Any | Out-Null
+            Write-Host "Added firewall rule: $($r.Name)"
+        }
+    }
+    foreach ($p in @(Get-WifiProfiles | Where-Object { $_.NetworkCategory -eq "Public" })) {
+        Set-NetConnectionProfile -InterfaceIndex $p.InterfaceIndex -NetworkCategory Private
+        Write-Host "Set $($p.InterfaceAlias) ($($p.Name)) to Private"
+    }
+    exit 0
+}
+
+function Test-Tcp([string]$HostName, [int]$Port, [int]$TimeoutMs = 1500) {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $c.BeginConnect($HostName, $Port, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { return $false }
+        $c.EndConnect($iar)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        $c.Close()
+    }
+}
+
+function Get-WifiIp {
+    try {
+        $r = Find-NetRoute -RemoteIPAddress $DishIp -ErrorAction Stop |
+            Where-Object { $_.IPAddress } | Select-Object -First 1
+        if ($r) { return $r.IPAddress }
+    } catch { }
+    try {
+        $a = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+            Where-Object { $_.InterfaceAlias -like "Wi-Fi*" -or $_.InterfaceAlias -like "WLAN*" } |
+            Select-Object -First 1
+        if ($a) { return $a.IPAddress }
+    } catch { }
+    return $null
+}
+
+$SshOpts = @("-c", "aes128-ctr", "-o", "MACs=hmac-sha2-256", "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new")
+
+function Invoke-Qnx([string]$Command) {
+    $out = & ssh @SshOpts "root@$QnxIp" $Command 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    if ($out -match "REMOTE HOST IDENTIFICATION HAS CHANGED") {
+        # The VM image was rebuilt and got a new host key. It is our own host-only VM, so refresh it.
+        Warn "The QNX VM has a new ssh host key; replacing the old one for $QnxIp in known_hosts."
+        & ssh-keygen -R $QnxIp | Out-Null
+        $out = & ssh @SshOpts "root@$QnxIp" $Command 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    }
+    return @{ Code = $code; Out = $out }
+}
+
+if (-not $RepoDir) {
+    $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+}
+$Host.UI.RawUI.WindowTitle = "StarPulse QNX launcher"
+Say "StarPulse QNX launcher  (repo: $RepoDir)"
+
+# ---------------------------------------------------------------- 1. QNX SDP environment
+$envBat = Join-Path $SdpDir "qnxsdp-env.bat"
+if (Test-Path $envBat) {
+    $lines = cmd.exe /c "call `"$envBat`" >nul 2>&1 && set"
+    foreach ($l in $lines) {
+        $i = $l.IndexOf("=")
+        if ($i -gt 0) { [Environment]::SetEnvironmentVariable($l.Substring(0, $i), $l.Substring($i + 1), "Process") }
+    }
+    Say "1/8 Loaded QNX SDP environment from $envBat"
+} else {
+    Warn "1/8 $envBat not found. Pass -SdpDir <folder>. Continuing (deploy works if bin\ is already built)."
+}
+if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
+    Warn "ssh.exe not found. Install Windows 'OpenSSH Client' (Settings > System > Optional features) and rerun."
+    exit 1
+}
+
+# ---------------------------------------------------------------- 2. Starlink Wi-Fi / dish
+Say "2/8 Checking the Starlink dish at ${DishIp}:${DishPort} ..."
+$dishOk = Test-Tcp $DishIp $DishPort 3000
+if (-not $dishOk) {
+    Warn "The laptop cannot reach the dish."
+    Info "Join the Starlink Wi-Fi on this laptop (the dish only answers once the laptop is on it),"
+    Info "and check the Starlink app says Online. Waiting up to 90 s; the launcher continues either way."
+    for ($t = 0; $t -lt 30 -and -not $dishOk; $t++) {
+        Start-Sleep -Seconds 3
+        $dishOk = Test-Tcp $DishIp $DishPort 2000
+    }
+}
+if ($dishOk) { Say "    Dish answers on ${DishIp}:${DishPort}." }
+else { Warn "    Still no dish. The QNX poller keeps retrying; join the Starlink Wi-Fi and it will go LIVE." }
+
+# ---------------------------------------------------------------- 3. firewall + Private network
+$missing = @(Get-MissingRules)
+$public = @(Get-WifiProfiles | Where-Object { $_.NetworkCategory -eq "Public" })
+if ($missing.Count -gt 0 -or $public.Count -gt 0) {
+    Say "3/8 Allowing UDP 9201, TCP 9202, UDP 9203 and marking the Wi-Fi Private (one Windows admin prompt) ..."
+    try {
+        Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -ArgumentList @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-FirewallOnly") | Out-Null
+    } catch {
+        Warn "The admin prompt was declined. The phone may not reach the laptop until the rules exist."
+    }
+    if (@(Get-MissingRules).Count -gt 0) { Warn "    Some firewall rules are still missing (see docs/CODELAB.md, Firewall)." }
+} else {
+    Say "3/8 Firewall rules present and the Wi-Fi is a Private network."
+}
+
+# ---------------------------------------------------------------- 4. QNX VM
+$vbox = $null
+foreach ($cand in @($env:VBOX_MSI_INSTALL_PATH, $env:VBOX_INSTALL_PATH, "C:\Program Files\Oracle\VirtualBox")) {
+    if ($cand) {
+        $exe = Join-Path $cand "VBoxManage.exe"
+        if (Test-Path $exe) { $vbox = $exe; break }
+    }
+}
+if (-not $vbox) {
+    $c = Get-Command VBoxManage.exe -ErrorAction SilentlyContinue
+    if ($c) { $vbox = $c.Source }
+}
+
+function Get-Vms([string]$which) {
+    $list = @()
+    foreach ($line in (& $vbox list $which 2>$null)) {
+        if ($line -match '^"(.+)" \{([0-9a-fA-F-]+)\}$') { $list += @{ Name = $Matches[1]; Uuid = $Matches[2] } }
+    }
+    return $list
+}
+
+$vm = $null
+if ($vbox) {
+    $all = @(Get-Vms "vms")
+    if ($VmName) { $vm = $all | Where-Object { $_.Name -eq $VmName } | Select-Object -First 1 }
+    if (-not $vm) {
+        # The VM whose files live in the mkqnximage folder is the one we want.
+        foreach ($v in $all) {
+            $cfg = (& $vbox showvminfo $v.Uuid --machinereadable 2>$null | Select-String '^CfgFile=') -replace '^CfgFile="?(.*?)"?$', '$1'
+            if ($cfg -and $cfg.ToString().ToLower().StartsWith($VmDir.ToLower())) { $vm = $v; break }
+        }
+    }
+    if (-not $vm) { $vm = $all | Where-Object { $_.Name -eq (Split-Path $VmDir -Leaf) } | Select-Object -First 1 }
+    if (-not $vm) {
+        $qnx = @($all | Where-Object { $_.Name -match "qnx" })
+        if ($qnx.Count -eq 1) { $vm = $qnx[0] }
+    }
+}
+
+$sshUp = Test-Tcp $QnxIp 22 1500
+$freshBoot = $false
+if ($sshUp) {
+    Say "4/8 QNX VM already answering on ${QnxIp}."
+} elseif ($vm) {
+    $running = @(Get-Vms "runningvms" | Where-Object { $_.Uuid -eq $vm.Uuid })
+    if ($running.Count -gt 0) {
+        Say "4/8 VM '$($vm.Name)' is running; waiting for it to answer."
+    } else {
+        $type = "headless"
+        if ($VmWindow) { $type = "gui" }
+        Say "4/8 Starting VM '$($vm.Name)' ($type) ..."
+        & $vbox startvm $vm.Uuid --type $type
+        if ($LASTEXITCODE -ne 0) {
+            Warn "VBoxManage could not start it; falling back to mkqnximage --run in a new window."
+            Start-Process cmd.exe -WorkingDirectory $VmDir -ArgumentList "/k title StarPulse QNX VM & call `"$envBat`" & cd /d `"$VmDir`" & mkqnximage --run"
+        }
+        $freshBoot = $true
+    }
+} else {
+    Say "4/8 No VirtualBox VM found by name; running mkqnximage --run in a new window ..."
+    Start-Process cmd.exe -WorkingDirectory $VmDir -ArgumentList "/k title StarPulse QNX VM & call `"$envBat`" & cd /d `"$VmDir`" & mkqnximage --run"
+    $freshBoot = $true
+}
+
+# ---------------------------------------------------------------- 5. ssh + build + deploy
+if (-not $sshUp) {
+    Info "Waiting for ssh on ${QnxIp}:22 (up to 4 min) ..."
+    $deadline = (Get-Date).AddMinutes(4)
+    while (-not (Test-Tcp $QnxIp 22 1500) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+    if (-not (Test-Tcp $QnxIp 22 1500)) {
+        Warn "The VM never answered on ${QnxIp}:22. Check the VirtualBox window / host-only adapter, then rerun."
+        exit 2
+    }
+    Start-Sleep -Seconds 3
+}
+$probe = Invoke-Qnx "echo STARPULSE_OK"
+if ($probe.Out -notmatch "STARPULSE_OK") {
+    Warn "ssh root@$QnxIp did not log in without a password:"
+    Info ($probe.Out.Trim())
+    Info "Run once in cmd:  ssh -c aes128-ctr -o MACs=hmac-sha2-256 root@$QnxIp   (accept the key), then rerun."
+    exit 3
+}
+Say "5/8 ssh root@$QnxIp works."
+
+Push-Location $RepoDir
+try {
+    if (Get-Command make -ErrorAction SilentlyContinue) {
+        Info "make (rebuilds only what changed) ..."
+        & make all
+        if ($LASTEXITCODE -ne 0) { Warn "make failed; deploying the binaries already in bin\ if present." }
+    } else {
+        Warn "make not on PATH (SDP env not loaded?); using the binaries already in bin\."
+    }
+    $stamp = Join-Path $RepoDir "bin\.starpulse_deployed"
+    $have = (Invoke-Qnx "ls /tmp/starpulse/starlink_rm /tmp/starpulse/vehicle_rm /tmp/starpulse/outage_monitor >/dev/null 2>&1 && echo HAVE_BINS").Out -match "HAVE_BINS"
+    $newer = -not (Test-Path $stamp)
+    if (-not $newer) {
+        $st = (Get-Item $stamp).LastWriteTime
+        foreach ($b in $Bins) {
+            $f = Join-Path $RepoDir "bin\$b"
+            if ((Test-Path $f) -and ((Get-Item $f).LastWriteTime -gt $st)) { $newer = $true }
+        }
+    }
+    if ($ForceDeploy -or $freshBoot -or -not $have -or $newer) {
+        $local = @()
+        foreach ($b in ($Bins + @("jitter_bench"))) {
+            $f = Join-Path $RepoDir "bin\$b"
+            if (Test-Path $f) { $local += $f }
+        }
+        if ($local.Count -lt $Bins.Count) {
+            Warn "bin\ is missing binaries (need starlink_rm, vehicle_rm, outage_monitor). Run make with the SDP env."
+            exit 4
+        }
+        Say "    Deploying to /tmp/starpulse on QNX ..."
+        Invoke-Qnx "slay starlink_rm >/dev/null 2>&1; slay vehicle_rm >/dev/null 2>&1; slay outage_monitor >/dev/null 2>&1; mkdir -p /tmp/starpulse" | Out-Null
+        & scp -c aes128-ctr -o MACs=hmac-sha2-256 -o BatchMode=yes @local "root@${QnxIp}:/tmp/starpulse/"
+        if ($LASTEXITCODE -ne 0) { Warn "scp failed; see the message above."; exit 5 }
+        Invoke-Qnx "chmod +x /tmp/starpulse/*" | Out-Null
+        Set-Content -Path $stamp -Value (Get-Date -Format o)
+        Say "    Deployed."
+    } else {
+        Say "    Binaries on QNX are current; no deploy needed."
+    }
+} finally {
+    Pop-Location
+}
+
+# ---------------------------------------------------------------- 6. tunnel + QNX services
+$tunnelRunning = @(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*9200:${DishIp}:9200*" })
+if ($tunnelRunning.Count -gt 0) {
+    Say "6/8 Tunnel window already running; leaving it."
+} else {
+    Say "6/8 Opening the tunnel window (dish -> QNX, starts starlink_rm, vehicle_rm, outage_monitor) ..."
+    Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\StarPulseTunnel.ps1`" -QnxIp $QnxIp"
+}
+
+# ---------------------------------------------------------------- 7. laptop relay
+if (Test-Tcp "127.0.0.1" 9202 800) {
+    Say "7/8 Relay already listening on :9202; leaving it."
+} else {
+    $py = $null
+    if (Get-Command py -ErrorAction SilentlyContinue) { $py = "py -3" }
+    elseif (Get-Command python -ErrorAction SilentlyContinue) { $py = "python" }
+    if (-not $py) {
+        Warn "Python 3 not found. Install it from python.org (tick 'Add to PATH') and rerun."
+        exit 6
+    }
+    Say "7/8 Opening the relay window (UDP 9201, TCP 9202, discovery UDP 9203) ..."
+    Start-Process cmd.exe -WorkingDirectory $RepoDir -ArgumentList "/k title StarPulse relay & cd /d `"$RepoDir`" & $py scripts\laptop_relay.py --qnx-ip $QnxIp"
+}
+
+# ---------------------------------------------------------------- 8. wait for the dish, open the HUD
+Say "8/8 Waiting for /dev/starlink to go LIVE (up to 60 s) ..."
+$live = $false
+$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $deadline) {
+    try {
+        $r = Invoke-RestMethod -Uri "http://127.0.0.1:9202/starlink" -TimeoutSec 3
+        if ($r.connected -eq $true) { $live = $true; break }
+    } catch { }
+    Start-Sleep -Seconds 2
+}
+if ($live) { Say "    Dish is LIVE through QNX." }
+else {
+    Warn "Dish not live yet. Look at the tunnel window for 'starlink_rm: LIVE dish'."
+    Info "A first 'read timeout' is normal; it usually goes LIVE a few seconds after the laptop joins Starlink Wi-Fi."
+}
+Start-Process "http://127.0.0.1:9202/"
+
+$wifiIp = Get-WifiIp
+Write-Host ""
+Say "Ready."
+if ($wifiIp) { Info "Laptop Starlink Wi-Fi IP: $wifiIp" }
+else { Warn "Could not find the laptop's Starlink Wi-Fi IP (is it on the Starlink Wi-Fi?)." }
+Info "Phone: join the same Starlink Wi-Fi, open StarPulse, leave the host blank (it finds the laptop),"
+Info "or type $wifiIp, then tap Start Live Streaming. Generate Report works even after you go offline."
+Info "Stop everything: StopStarPulse.bat"
+exit 0

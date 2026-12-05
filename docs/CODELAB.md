@@ -342,6 +342,22 @@ If a resource manager isn't running, its endpoint returns an explicit `{"connect
 
 ## Step 5 — Laptop Wi-Fi relay, web HUD, and Pixel 10 app
 
+### Fast path: the one-click launcher (Windows)
+
+Everything in this step (and the deploy plus tunnel from Steps 2 to 4) is automated by **`scripts\windows\StartStarPulse.bat`**. Join the laptop to the Starlink Wi-Fi, double-click it as your normal user, and it:
+
+1. loads `C:\Users\pinar\qnx800\qnxsdp-env.bat`;
+2. checks `192.168.100.1:9200` and tells you to join the Starlink Wi-Fi if the dish does not answer;
+3. adds the firewall rules for UDP 9201, TCP 9202 and UDP 9203 and sets the Wi-Fi profile to Private, with one UAC prompt only if something is missing;
+4. starts the VM if needed (`VBoxManage startvm --type headless`, found via `VBoxManage list vms`, else `mkqnximage --run` in a new window) and waits for ssh on `192.168.56.101`;
+5. runs `make` and deploys to `/tmp/starpulse` (always after a fresh boot, since `/tmp` is wiped);
+6. opens a tunnel window: `ssh -c aes128-ctr -o MACs=hmac-sha2-256 -o ServerAliveInterval=15 -R 9200:192.168.100.1:9200 root@192.168.56.101` running `starlink_rm --interval-ms 500`, `vehicle_rm` and `outage_monitor`, reconnecting if the session drops;
+7. opens the relay window (`scripts\laptop_relay.py`, including the phone auto-discovery responder on UDP 9203);
+8. waits for `/starlink` to report `"connected":true`, opens <http://127.0.0.1:9202/> and prints the laptop's Starlink Wi-Fi IP.
+
+`scripts\windows\StopStarPulse.bat` undoes it (`-PowerOffVm` also shuts the VM down). The manual commands below remain the fallback and show exactly what the launcher runs.
+
+
 The VM lives on the VirtualBox host-only network. The phone lives on the Starlink Wi-Fi. `scripts/laptop_relay.py` (Python 3.8+, zero dependencies) sits on the laptop and forwards bytes **unchanged**:
 
 - UDP `0.0.0.0:9201` → `192.168.56.101:9201` (`vehicle_rm`)
@@ -354,7 +370,10 @@ The VM lives on the VirtualBox host-only network. The phone lives on the Starlin
 ```bat
 netsh advfirewall firewall add rule name="StarPulse vehicle UDP 9201" dir=in action=allow protocol=UDP localport=9201
 netsh advfirewall firewall add rule name="StarPulse bridge HTTP 9202" dir=in action=allow protocol=TCP localport=9202
+netsh advfirewall firewall add rule name="StarPulse discovery UDP 9203" dir=in action=allow protocol=UDP localport=9203
 ```
+
+If the phone still cannot connect, Windows may be treating the Starlink Wi-Fi as a **Public** network. From the same Administrator prompt: `powershell Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private` (the launcher does this for you).
 
 ### Start the relay and open the HUD
 
@@ -377,8 +396,8 @@ In Android Studio: **File → Open…** the `android/` directory, decline any AG
 On first launch:
 
 1. Tap **Start Live Streaming** and allow **Precise** location.
-2. Set **QNX bridge host IP** to the laptop's Wi-Fi IPv4 (`ipconfig`), then **Save**.
-3. The Camry-style monochrome 0–140 MPH speedometer is driven by real GPS + IMU fusion; it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives. The live route trail, the **Signal drops** list (road name, time, metric, duration, obstruction %), and the Hybrid Outage Engine (Gemini Nano on-device in a dead zone, cloud only when online) use the same real frames. Incidents are appended to `filesDir/starpulse_incidents.jsonl`. After you stop a recording, **Generate Report** writes the **StarPulse QNX Drive Report** (PDF + JSON) to `Downloads/StarPulse` for that session and POSTs a compact summary to `/reports` on the same bridge host so it appears on the dashboard's Drive Reports list (a failed POST only shows a small note; the PDF and share sheet are never blocked), start to stop: a route map with a Florida inset and the worst 0.5-mile section in blue, plain-language findings, the score formula, what to check on the next drive, where to test next, and the last known position. It prefers QNX `/capture`, `/events` and `/metrics` when reachable and falls back to the phone's session, labeled by source. Road names come from OpenStreetMap Nominatim (1 request/s, cached; `scripts/geocode.py` is the matching laptop helper).
+2. Leave **QNX bridge host IP** blank: once streaming starts, the app broadcasts `STARPULSE_DISCOVER` on UDP 9203, the relay answers, and the app uses the address the answer came from (the laptop's Starlink Wi-Fi IP, e.g. `192.168.1.241`, never the VirtualBox `192.168.56.1` or Hyper-V `172.x` adapters). **Find laptop on this Wi-Fi** runs the same probe on demand. Typing the IP and tapping **Save** still works as an override; if that host stops answering, the app looks again.
+3. The Camry-style monochrome 0–140 MPH speedometer is driven by real GPS + IMU fusion; it shows `— MPH` / `ACQUIRING GPS FIX` until a GPS speed arrives. The live route trail, the **Signal drops** list (road name, time, metric, duration, obstruction %), and the Hybrid Outage Engine (Gemini Nano on-device in a dead zone, cloud only when online) use the same real frames. Incidents are appended to `filesDir/starpulse_incidents.jsonl`. Every recording is also appended to app-private storage while it runs (flushed every few seconds; last 5 drives kept), so a drive survives losing internet, the laptop closing, or the app being killed: the next launch closes an unfinished drive at its last saved reading. **Generate Report** works during a recording too (it stops it first). When you tap it, it writes the **StarPulse QNX Drive Report** (PDF + JSON) to `Downloads/StarPulse` for that session and POSTs a compact summary to `/reports` on the same bridge host so it appears on the dashboard's Drive Reports list (a failed POST only shows a small note; the PDF and share sheet are never blocked), start to stop: a route map with a Florida inset and the worst 0.5-mile section in blue, plain-language findings, the score formula, what to check on the next drive, where to test next, and the last known position. It prefers QNX `/capture`, `/events` and `/metrics` when reachable and falls back to the phone's session, labeled by source. Road names come from OpenStreetMap Nominatim (1 request/s, cached; `scripts/geocode.py` is the matching laptop helper). Offline, the bridge gets a short `/health` probe (about 2.5 s) before the app falls back to its own log, the map is drawn on a lat/lon grid labeled "Map tiles unavailable offline", and places are shown as coordinates.
 
 ### What a real road test looks like
 
@@ -423,7 +442,13 @@ Live `DishGetStatusResponse` on current Mini firmware nests `obstruction` and `g
 **3. Windows Firewall swallowing UDP `:9201`.**
 `vehicle_rm` will sit in `awaiting_pixel_telemetry` forever, and `laptop_relay.py` will show `udp rx=0`, if the inbound UDP 9201 (or TCP 9202) rule isn't present. Add the two `netsh advfirewall` rules in Step 5 from an **Administrator** prompt, then confirm the Pixel host IP is the laptop's *Wi-Fi* IPv4, not `192.168.56.101` (the phone cannot reach the host-only adapter).
 
-**4. Keep the car engine running when the Mini is on a 12 V outlet.**
+**4a. Android 17: Chrome cannot open `http://<laptop-ip>:9202/` (`ERR_TOO_MANY_RETRIES` or `ERR_LOCAL_NETWORK_PERMISSION_MISSING`).**
+Android 17 puts local-network access behind a runtime permission that shows up as **Nearby devices**. Chrome on the phone needs it to open the dashboard by its LAN IP: **Settings → Apps → Chrome → Permissions → Nearby devices → Allow**. If it already says Allow and still fails, switch it to Don't allow and back to Allow (a known Chrome issue on Android 17). The StarPulse app targets SDK 35, and Android currently grants such apps local-network access implicitly, so the app should not need the toggle. If a future build targets SDK 37 or later, it will have to request `ACCESS_LOCAL_NETWORK`, and you would allow **Nearby devices** for StarPulse too.
+
+**4b. "App not installed" when updating the phone app.**
+Debug APKs used to be signed with each computer's own `~/.android/debug.keystore`, so an APK built on another machine could not install over the old one. The project now signs debug builds with the shared, public debug key in `android/keystore/` (see its README). Uninstall the old app **once**, then every later debug APK installs over the top.
+
+**5. Keep the car engine running when the Mini is on a 12 V outlet.**
 The Starlink Mini only draws on the order of tens of watts, well under a typical 120 W socket, but a key-off 12 V rail sits near ~12.2 V and sags down a long cable. With the engine running, the alternator holds roughly **13.8–14.4 V**, which is what kept our Mini from browning out and rebooting the dish mid-drive. Unplug unused USB ports on a multi-output 12 V adapter so the dish gets a clean budget, and unplug the car adapter before you pull the DC connector out of the dish.
 
 ---
