@@ -10,7 +10,7 @@ import java.util.TimeZone
 /**
  * Builds a [DriveReport] for one recording session (start to stop). QNX outage_monitor
  * data (/capture, /events, /metrics) is preferred; the phone's own session log is the
- * fallback. Road names come from [roadNamer] for drop and segment points only.
+ * fallback. Road names come from [roadNamer] for featured spots, hubs and other shown points first, then remaining drops, with a per-report lookup budget.
  */
 object DriveReportBuilder {
 
@@ -86,15 +86,6 @@ object DriveReportBuilder {
         val connKnown = ticks.filter { it.connected != null }
         val connectedPct = if (connKnown.isEmpty()) null else 100.0 * connKnown.count { it.connected == true } / connKnown.size
 
-        // ---- road names (cached, rate-limited; coordinates when offline)
-        val names = HashMap<String, String>()
-        fun placeOf(p: LatLon?): String {
-            if (p == null) return "an unknown spot (no GPS fix)"
-            val k = NominatimRoadNamer.key(p.lat, p.lon)
-            return names.getOrPut(k) {
-                roadNamer?.roadName(p.lat, p.lon) ?: BlackBoxParsers.formatCoord(p.lat, p.lon)
-            }
-        }
         // ---- incidents from the whole feed, clustered with every other saved drive
         val thisId = driveId ?: ("session_" + (sessionStartMs ?: base.session.startMs ?: generatedAtMs))
         val feedIncidents = Hotspots.incidents(thisId, drops, ticks)
@@ -103,31 +94,45 @@ object DriveReportBuilder {
         val clusters = Hotspots.cluster(drives, zone)
         val spotOf = HashMap<Incident, Hotspot>()
         clusters.forEach { h -> h.incidents.forEach { spotOf[it] = h } }
-        (clusters.take(Hotspots.TOP_N) + listOfNotNull(clusters.firstOrNull { it.cls == SkyClass.OBSTRUCTION })).distinct().forEach { h ->
+        val hubs = HubSites.evaluate(drives, zone)
+
+        // ---- road names (cached, rate-limited, budget-capped; coordinates when offline)
+        // Spend the lookup budget on what the report shows first: top spots, hubs, then
+        // the worst stretch and last-known point. Remaining incidents reuse the cache
+        // or fall back to coordinates so a long drive cannot stall on one Nominatim call per pin.
+        val names = HashMap<String, String>()
+        fun placeOf(p: LatLon?): String {
+            if (p == null) return "an unknown spot (no GPS fix)"
+            val k = NominatimRoadNamer.key(p.lat, p.lon)
+            return names.getOrPut(k) {
+                roadNamer?.roadName(p.lat, p.lon) ?: BlackBoxParsers.formatCoord(p.lat, p.lon)
+            }
+        }
+        val featuredSpots = (clusters.take(Hotspots.TOP_N) + listOfNotNull(clusters.firstOrNull { it.cls == SkyClass.OBSTRUCTION })).distinct()
+        featuredSpots.forEach { h ->
             h.place = placeOf(h.center)
             h.why = Hotspots.why(h)
             h.math = Hotspots.math(h)
+        }
+        (hubs.candidates + hubs.provisional).forEach { z -> z.place = placeOf(z.center) }
+
+        val worstStart = worst?.let { placeOf(it.start) }
+        val worstEnd = worst?.let { placeOf(it.end) }
+        val lastKnownPlace = base.lastKnownPosition?.let { placeOf(LatLon(it.latitude, it.longitude)) }
+        val (findings, more) = DriveRules.findings(drops, worst) { d ->
+            placeOf(if (d.latitude != null && d.longitude != null) LatLon(d.latitude, d.longitude) else null)
         }
         val namedIncidents = feedIncidents.map { i ->
             val p = i.point
             if (p == null) i else i.copy(drop = i.drop.copy(place = placeOf(p)))
         }
-        val hubs = HubSites.evaluate(drives, zone)
-        (hubs.candidates + hubs.provisional).forEach { z -> z.place = placeOf(z.center) }
-        val county = route.getOrNull(route.size / 2)?.let { mid ->
-            placeOf(mid)
-            countyOf?.invoke(mid.lat, mid.lon)
-        }
-
-        val worstStart = worst?.let { placeOf(it.start) }
-        val worstEnd = worst?.let { placeOf(it.end) }
-        val (findings, more) = DriveRules.findings(drops, worst) { d ->
-            placeOf(if (d.latitude != null && d.longitude != null) LatLon(d.latitude, d.longitude) else null)
-        }
         val namedDrops = drops.map { d ->
             if (d.latitude == null || d.longitude == null) d
             else d.copy(place = names[NominatimRoadNamer.key(d.latitude, d.longitude)])
         }
+        // County is cache-only (filled when a nearby point was named). Do not spend a
+        // Nominatim call on the mid-route point just to fill this label.
+        val county = route.getOrNull(route.size / 2)?.let { mid -> countyOf?.invoke(mid.lat, mid.lon) }
 
         val startHour = (sessionStartMs ?: base.session.startMs)?.let { ms ->
             Calendar.getInstance(zone).apply { timeInMillis = ms }.get(Calendar.HOUR_OF_DAY)
@@ -146,7 +151,6 @@ object DriveReportBuilder {
         )
         val whereNext = DriveRules.recommendations(clusters, drives.size, route, feedIncidents, hubs, facts, zone, ::placeOf)
         val nextDrive = whereNext.map { it.text }
-        val lastKnownPlace = base.lastKnownPosition?.let { placeOf(LatLon(it.latitude, it.longitude)) }
 
         if (roadNamer != null && names.values.any { it.matches(COORD_RE) }) {
             notes += "Some road names were unavailable offline; coordinates are shown instead."

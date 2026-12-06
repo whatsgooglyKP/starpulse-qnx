@@ -1027,7 +1027,7 @@ private fun DriveReportCard(
         val status = when {
             streaming -> "Recording, saved on this phone about every 30 s, and immediately when an incident is logged or the app leaves the screen. Tap to stop and generate this drive's report."
             !sessionStopped -> "Start and stop a recording to generate its report."
-            state is ReportUiState.Generating -> "Reading the QNX capture if reachable, naming roads and drawing the map…"
+            state is ReportUiState.Generating -> state.step
             state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}" +
                 (state.sourceNote?.let { "\n$it" } ?: "") +
                 (state.bridgeNote?.let { "\n$it" } ?: "")

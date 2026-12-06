@@ -15,14 +15,19 @@ fun interface RoadNamer {
  * Reverse geocoder backed by OpenStreetMap Nominatim (https://nominatim.org).
  * Follows the public usage policy: at most 1 request per second, an identifying
  * User-Agent, and a local cache keyed by lat/lon rounded to 4 decimals (~11 m) so
- * repeated pins on the same stretch never re-query. Only drop and segment points
- * are looked up, never every sample, and [maxLookups] caps network calls per report.
+ * repeated pins on the same stretch never re-query.
+ *
+ * Network work is capped per report by [maxLookups] and a wall-clock [maxBudgetMs]
+ * so naming cannot stall Generate Report. Cache hits are instant and do not count
+ * against either cap; once the budget or lookup cap is hit, further points fall
+ * back to coordinates.
  */
 class NominatimRoadNamer(
     private val cacheFile: File?,
-    private val maxLookups: Int = 25,
+    private val maxLookups: Int = DEFAULT_MAX_LOOKUPS,
     private val minIntervalMs: Long = 1_100L,
-    private val timeoutMs: Int = 4_000,
+    private val timeoutMs: Int = 1_500,
+    private val maxBudgetMs: Long = DEFAULT_BUDGET_MS,
     private val endpoint: String = ENDPOINT,
 ) : RoadNamer {
 
@@ -30,12 +35,17 @@ class NominatimRoadNamer(
     private var lookups = 0
     private var lastCallMs = 0L
     private var offline = false
+    private var budgetStartMs = 0L
+
+    /** Network calls used since the last [resetBudget]. Cache hits are not counted. */
+    val networkLookups: Int get() = lookups
 
     /** Start a fresh lookup budget (e.g. one per report) and retry the network. */
     @Synchronized
     fun resetBudget() {
         lookups = 0
         offline = false
+        budgetStartMs = 0L
     }
 
     /** Cached name only; never touches the network. */
@@ -51,11 +61,18 @@ class NominatimRoadNamer(
         val key = key(lat, lon)
         cache[key]?.let { return it }
         if (offline || lookups >= maxLookups) return null
-        val wait = minIntervalMs - (System.currentTimeMillis() - lastCallMs)
-        if (wait > 0) Thread.sleep(wait)
+        if (budgetStartMs == 0L) budgetStartMs = System.currentTimeMillis()
+        val remaining = maxBudgetMs - (System.currentTimeMillis() - budgetStartMs)
+        val wait = if (lastCallMs == 0L) 0L else minIntervalMs - (System.currentTimeMillis() - lastCallMs)
+        val waitNeeded = wait.coerceAtLeast(0L)
+        // Leave a little time to actually make the request after the rate-limit sleep.
+        if (remaining < MIN_REQUEST_MS || waitNeeded + MIN_REQUEST_MS > remaining) return null
+        if (waitNeeded > 0) Thread.sleep(waitNeeded)
         lookups++
+        val callTimeout = minOf(timeoutMs, (maxBudgetMs - (System.currentTimeMillis() - budgetStartMs)).toInt())
+            .coerceAtLeast(MIN_REQUEST_MS.toInt())
         val name = try {
-            fetch(lat, lon)
+            fetch(lat, lon, callTimeout)
         } catch (e: Exception) {
             offline = true // one failure means no network; fall back to coordinates for the rest
             null
@@ -70,7 +87,7 @@ class NominatimRoadNamer(
         return name?.first
     }
 
-    private fun fetch(lat: Double, lon: Double): Pair<String, String?>? {
+    private fun fetch(lat: Double, lon: Double, callTimeoutMs: Int): Pair<String, String?>? {
         val url = String.format(
             Locale.US,
             "%s?format=jsonv2&lat=%.6f&lon=%.6f&zoom=17&addressdetails=1",
@@ -78,8 +95,8 @@ class NominatimRoadNamer(
         )
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
-            conn.connectTimeout = timeoutMs
-            conn.readTimeout = timeoutMs
+            conn.connectTimeout = callTimeoutMs
+            conn.readTimeout = callTimeoutMs
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.setRequestProperty("Accept-Language", "en")
             if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
@@ -114,8 +131,10 @@ class NominatimRoadNamer(
     companion object {
         const val ENDPOINT = "https://nominatim.openstreetmap.org/reverse"
         const val USER_AGENT = "StarPulseQNX/1.0 (+https://github.com/whatsgooglyKP/starpulse-qnx)"
-
+        const val DEFAULT_MAX_LOOKUPS = 8
+        const val DEFAULT_BUDGET_MS = 2_500L
         const val COUNTY_PREFIX = "county:"
+        private const val MIN_REQUEST_MS = 200L
 
         /** "Lake County, FL" from a Nominatim reply (county + ISO 3166-2 state code); null when absent. */
         fun county(o: JSONObject): String? {

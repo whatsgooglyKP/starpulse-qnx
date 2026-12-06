@@ -50,7 +50,11 @@ import kotlinx.coroutines.withContext
 
 sealed class ReportUiState {
     data object Idle : ReportUiState()
-    data object Generating : ReportUiState()
+    data class Generating(val step: String = DEFAULT_STEP) : ReportUiState() {
+        companion object {
+            const val DEFAULT_STEP = "Reading the QNX capture if reachable, naming roads and drawing the map…"
+        }
+    }
     data class Saved(
         val pdfName: String,
         val jsonName: String,
@@ -482,6 +486,8 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
      * Builds the Drive Report for the selected session (start to stop). Tapping it while
      * recording stops the recording first. Works with no network: the bridge gets a short
      * probe, then the phone's saved log is used; the map degrades to a lat/lon grid.
+     * Each network step has a short timeout and a wall-clock budget so a slow or
+     * unreachable QNX capture, road-name lookup, or map tile cannot hang the button.
      */
     fun generateReport() {
         if (_reportState.value is ReportUiState.Generating) return
@@ -493,13 +499,14 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val app = getApplication<Application>()
-        _reportState.value = ReportUiState.Generating
+        _reportState.value = ReportUiState.Generating("Loading this drive's saved log…")
         viewModelScope.launch {
             try {
                 val data = withContext(Dispatchers.IO) { loadSessionData(session) }
                 val online = hasValidatedInternet()
+                _reportState.value = ReportUiState.Generating("Checking the QNX bridge…")
                 val host = hostOrNull() ?: withContext(Dispatchers.IO) {
-                    BridgeDiscovery.discover(app, timeoutMs = 2_000)?.host?.also { _discoveredHost.value = it }
+                    BridgeDiscovery.discover(app, timeoutMs = 1_500)?.host?.also { _discoveredHost.value = it }
                 }
                 val remote = withContext(Dispatchers.IO) {
                     if (host != null) QnxCaptureClient.fetch(host) else RemoteCapture(captureError = "no bridge host set")
@@ -515,9 +522,10 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 // Fresh tile source per report so an earlier offline failure is retried; offline = cache only.
-                val tiles = OsmTileSource(tileCacheDir, maxDownloads = if (online) 48 else 0)
+                val tiles = OsmTileSource(tileCacheDir, maxDownloads = if (online) OsmTileSource.DEFAULT_MAX_DOWNLOADS else 0)
                 val namer: RoadNamer = if (online) roadNamer.also { it.resetBudget() }
                 else RoadNamer { lat, lon -> roadNamer.cached(lat, lon) }
+                _reportState.value = ReportUiState.Generating("Naming roads and scoring the drive…")
                 val report = withContext(Dispatchers.IO) {
                     DriveReportBuilder.build(
                         generatedAtMs = System.currentTimeMillis(),
@@ -533,6 +541,7 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
                         driveId = session.id,
                     )
                 }
+                _reportState.value = ReportUiState.Generating("Drawing the map…")
                 val saved = withContext(Dispatchers.IO) { DriveReportStore.save(app, report, tiles) }
                 val sourceNote = reportSourceNote(
                     online = online && !tiles.wentOffline,
