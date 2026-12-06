@@ -208,7 +208,7 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         }
         item { PhoneReadoutsCard(streaming, vehicle, phoneCardTitle(context.contentResolver)) }
         item { DishMetricsCard(streaming, starlink) }
-        item { SignalDropsCard(signalDrops, streaming, vm::roadNameFor) }
+        item { SignalDropsCard(signalDrops, streaming, liveResetGeneration, vm::roadNameFor) }
         item { RouteTrailCard(trail = route, vehicle = vehicle, incidents = incidents, onClear = vm::clearRoute) }
         item { VehicleCard(streaming, vehicle) }
         item {
@@ -737,6 +737,13 @@ private fun AiRoutingCard(
     incidentsPath: String,
 ) {
     HudCard(title = "Hybrid AI routing & live incident log") {
+        Text(
+            "All drives (running total)",
+            color = HudColors.TextMuted,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(bottom = 6.dp),
+        )
         MonoLine("Phone internet", if (online) "validated" else "offline / dead zone")
         MonoLine("Cloud API key", if (cloudKeySet) "configured" else "not set → on-device")
         MonoLine("Gemini Nano (AICore)", nanoAvailability.name)
@@ -758,8 +765,12 @@ private fun AiRoutingCard(
         }
         Spacer(Modifier.height(6.dp))
         Text("Last route: $routeLog", color = HudColors.TextMuted, fontSize = 11.sp)
-        Text("$incidentCount incidents · $incidentsPath", color = HudColors.TextMuted, fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace)
+        Text(
+            "All drives (running total) · $incidentCount incidents · $incidentsPath",
+            color = HudColors.TextMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+        )
     }
 }
 
@@ -767,12 +778,17 @@ private fun AiRoutingCard(
 private fun SignalDropsCard(
     drops: List<SignalDrop>,
     streaming: Boolean,
+    resetGeneration: Int,
     roadNameFor: suspend (Double, Double) -> String?,
 ) {
     // Road names are looked up after the recording stops (Nominatim, 1 request/s, cached).
-    val names = remember { mutableStateMapOf<String, String>() }
-    LaunchedEffect(drops, streaming) {
-        if (streaming) return@LaunchedEffect
+    // Keyed on resetGeneration so Reset for New Drive drops pending lookups and cached names.
+    val names = remember(resetGeneration) { mutableStateMapOf<String, String>() }
+    LaunchedEffect(drops, streaming, resetGeneration) {
+        if (streaming || drops.isEmpty()) {
+            names.clear()
+            return@LaunchedEffect
+        }
         drops.take(MAX_NAMED_DROPS).forEach { d ->
             val lat = d.latitude ?: return@forEach
             val lon = d.longitude ?: return@forEach

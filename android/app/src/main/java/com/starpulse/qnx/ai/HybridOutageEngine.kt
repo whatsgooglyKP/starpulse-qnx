@@ -124,6 +124,17 @@ class HybridOutageEngine(
         resetLinkState()
     }
 
+    /** Test hook: seed the running all-drive totals without the live pipeline. */
+    internal fun replaceTotalsForTest(
+        incidents: List<OutageIncident>,
+        metrics: UsageMetrics = _metrics.value,
+        routeLog: String = _lastRouteLog.value,
+    ) {
+        _incidents.value = incidents
+        _metrics.value = metrics
+        _lastRouteLog.value = routeLog
+    }
+
     private fun evaluate(s: StarlinkSnapshot) {
         val reasons = degradationReasons(s)
         if (s.connected) everConnected = true

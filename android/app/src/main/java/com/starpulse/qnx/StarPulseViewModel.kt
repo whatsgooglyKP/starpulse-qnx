@@ -195,10 +195,12 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Prepares the live UI for another drive: clears the saved laptop IP (so the next
      * start rediscovers the relay), the map trail / outage pins, live dish and
-     * GPS/IMU readouts, the selected session, and the report summary.
-     * Saved session files and reports are never deleted. An unfinished session is
-     * finalized through [SessionLog] (same path as crash recovery), not discarded.
-     * No-op while live streaming; the button is disabled then.
+     * GPS/IMU readouts, the selected session, the per-session signal-drop list, and
+     * the report summary.
+     * Saved session files, reports, and the all-drives incident log / usage totals
+     * ([HybridOutageEngine] jsonl and metrics) are never deleted or wiped.
+     * An unfinished session is finalized through [SessionLog] (same path as crash
+     * recovery), not discarded. No-op while live streaming; the button is disabled then.
      *
      * @return true if the reset ran, false if it was ignored because streaming is on.
      */
@@ -218,11 +220,15 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         _findingBridge.value = false
         clearRoute()
         sessionRecorder.clear()
-        engine.clearLiveIncidents()
+        // Keep the all-drives incident list, usage metrics, and starpulse_incidents.jsonl.
+        // Only drop the live "SIGNAL DROP" pill so the last outage does not stick.
+        engine.resetLinkState()
         vehicleStreamer.clearLiveReadings()
         starlinkClient.clearLiveReadings()
         _signalDrops.value = emptyList()
         _reportState.value = ReportUiState.Idle
+        dropsJob?.cancel()
+        dropsJob = null
         resetWork?.cancel()
         resetWork = viewModelScope.launch(Dispatchers.IO) {
             resetWorkThreadForTest = Thread.currentThread()
@@ -362,7 +368,9 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun refreshSignalDrops() {
+        val generation = _liveResetGeneration.value
         val s = _session.value ?: return
+        val sessionId = s.id
         val end = s.stopMs ?: Long.MAX_VALUE
         val samples = sessionRecorder.snapshot().filter { it.timestampMs >= s.startMs && it.timestampMs <= end }
         val drops = if (samples.isNotEmpty()) {
@@ -370,14 +378,35 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             DriveAnalysis.dropsFromIncidents(engine.incidents.value.filter { it.timestampUtcMs >= s.startMs && it.timestampUtcMs <= end })
         }
-        _signalDrops.value = drops
+        // Re-check after detectDrops: a Reset for New Drive (or a cancelled drops job)
+        // must not write the last session's rows back onto the empty card.
+        publishDropsIfCurrent(drops, sessionId, generation)
     }
 
     private fun refreshDropsFromDisk(id: String) {
+        val generation = _liveResetGeneration.value
         val p = runCatching { sessionLog.load(id) }.getOrNull() ?: return
         val drops = if (p.samples.isNotEmpty()) DriveAnalysis.detectDrops(BlackBoxParsers.ticksFromPhone(p.samples))
         else DriveAnalysis.dropsFromIncidents(p.incidents)
-        if (_session.value?.id == id) _signalDrops.value = drops
+        publishDropsIfCurrent(drops, id, generation)
+    }
+
+    private fun publishDropsIfCurrent(drops: List<SignalDrop>, sessionId: String?, generation: Int) {
+        if (_liveResetGeneration.value != generation) return
+        if (_session.value?.id != sessionId) return
+        _signalDrops.value = drops
+    }
+
+    internal fun refreshSignalDropsForTest() = refreshSignalDrops()
+
+    internal fun refreshDropsFromDiskForTest(id: String) = refreshDropsFromDisk(id)
+
+    internal fun replaceSignalDropsForTest(drops: List<SignalDrop>) {
+        _signalDrops.value = drops
+    }
+
+    internal fun replaceSessionForTest(session: RecordingSession) {
+        _session.value = session
     }
 
     private fun refreshSavedSessions() {
