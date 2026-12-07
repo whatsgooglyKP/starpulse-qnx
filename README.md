@@ -60,6 +60,13 @@ Once the SDP, the VM (`mkqnximage`), VirtualBox, Python 3 and this repo are set 
 
 Paths default to `C:\Users\pinar\qnx800`, `C:\Users\pinar\qnx-vm` and `192.168.56.101`; override with e.g. `StartStarPulse.bat -SdpDir D:\qnx800 -VmDir D:\qnx-vm`. The manual steps below are the fallback and show what the launcher does.
 
+**VM disk full (`scp` fails in step 5 with `write remote "/tmp/starpulse/...": Failure`).** The QNX VM's `/data` partition is only 63 MB, and `/tmp` is a symlink to `/data/var/tmp`, so its contents survive VM reboots. On Dec 7, 2026 it filled up with a 33 MB `io-sock` crash dump in `/data/var/dumper` plus a 25 MB drive capture (`/tmp/starpulse_drive_capture.jsonl`). Step 5 of the launcher now cleans up before it deploys:
+- It copies the drive logs (`/tmp/starpulse_*.jsonl`) to `%USERPROFILE%\starpulse-logs\<yyyyMMdd_HHmmss>\` on the laptop after stopping the QNX services, and deletes a log on the VM only when the laptop copy has the same size. It does this only when the services will be (re)started, by a deploy or by step 6 opening the tunnel window. If the tunnel window is already running and no deploy is needed, it leaves the logs alone.
+- It lists and deletes crash dumps (`/data/var/dumper/*.core`) and removes old copies of the binaries and their logs from the `/tmp` root (not `/tmp/starpulse`, not `keep_files`).
+- It runs `sync` (the QNX6 power-safe filesystem only shows freed space after that) and prints the free space on `/data`, with a warning below 30 MB.
+
+If the deploy `scp` still fails, the launcher prints the `/data` free space again and says the VM disk is probably full. If the tunnel window is open while a deploy happens, it can reconnect and restart the services about 5 s after they are stopped, so a log could be open again during the backup. In that case the size check keeps the log on the VM.
+
 ### Manual steps (fallback)
 
 ### 1. Load the SDP and boot a QNX 8.0 VM

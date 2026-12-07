@@ -408,6 +408,13 @@ Everything in this step (and the deploy plus tunnel from Steps 2 to 4) is automa
 
 `scripts\windows\StopStarPulse.bat` undoes it and shuts the QNX VM down (a clean `shutdown -b -S system` over ssh, then any leftover VirtualBox / QEMU / mkqnximage window). Pass `-KeepVm` to leave the VM running. The manual commands below remain the fallback and show exactly what the launcher runs.
 
+**VM disk full (`scp` fails in step 5 with `write remote "/tmp/starpulse/...": Failure`).** The QNX VM's `/data` partition is only 63 MB, and `/tmp` is a symlink to `/data/var/tmp`, so its contents survive VM reboots. On Dec 7, 2026 it filled up with a 33 MB `io-sock` crash dump in `/data/var/dumper` plus a 25 MB drive capture (`/tmp/starpulse_drive_capture.jsonl`). Step 5 of the launcher now cleans up before it deploys:
+- It copies the drive logs (`/tmp/starpulse_*.jsonl`) to `%USERPROFILE%\starpulse-logs\<yyyyMMdd_HHmmss>\` on the laptop after stopping the QNX services, and deletes a log on the VM only when the laptop copy has the same size. It does this only when the services will be (re)started, by a deploy or by step 6 opening the tunnel window. If the tunnel window is already running and no deploy is needed, it leaves the logs alone.
+- It lists and deletes crash dumps (`/data/var/dumper/*.core`) and removes old copies of the binaries and their logs from the `/tmp` root (not `/tmp/starpulse`, not `keep_files`).
+- It runs `sync` (the QNX6 power-safe filesystem only shows freed space after that) and prints the free space on `/data`, with a warning below 30 MB.
+
+If the deploy `scp` still fails, the launcher prints the `/data` free space again and says the VM disk is probably full. If the tunnel window is open while a deploy happens, it can reconnect and restart the services about 5 s after they are stopped, so a log could be open again during the backup. In that case the size check keeps the log on the VM.
+
 
 The VM lives on the VirtualBox host-only network. The phone lives on the Starlink Wi-Fi. `scripts/laptop_relay.py` (Python 3.8+, zero dependencies) sits on the laptop and forwards bytes **unchanged**:
 

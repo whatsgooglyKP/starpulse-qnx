@@ -123,6 +123,124 @@ function Invoke-Qnx([string]$Command) {
     return @{ Code = $code; Out = $out }
 }
 
+# ---------------------------------------------------------------- VM disk housekeeping (step 5)
+# The VM's /data partition is only 63 MB and /tmp is a symlink to /data/var/tmp, so it survives reboots.
+# On Dec 7 2026 a 33 MB io-sock core dump in /data/var/dumper plus a 25 MB drive capture filled it, and
+# the step 5 scp failed with "write remote ... Failure". These helpers free that space safely.
+
+# Remote size listing: one "SPLOG <bytes> <path>" / "SPDUMP <bytes> <path>" line per file.
+$QnxListLogs = 'for f in /tmp/starpulse_*.jsonl; do if [ -f "$f" ]; then echo "SPLOG $(wc -c < "$f" | tr -d '' '') $f"; fi; done'
+$QnxSlay = 'slay starlink_rm >/dev/null 2>&1; slay vehicle_rm >/dev/null 2>&1; slay outage_monitor >/dev/null 2>&1; sleep 1'
+$ScpOpts = @("-c", "aes128-ctr", "-o", "MACs=hmac-sha2-256", "-o", "BatchMode=yes")
+
+function Format-Size([int64]$bytes) {
+    if ($bytes -ge 1048576) { return ("{0:N1} MB" -f ($bytes / 1048576)) }
+    if ($bytes -ge 1024) { return ("{0:N0} KB" -f ($bytes / 1024)) }
+    return "$bytes B"
+}
+
+function Get-Leaf([string]$path) {
+    # Remote paths use '/', which Split-Path -Leaf does not split on in Windows PowerShell 5.1.
+    return $path.Substring($path.LastIndexOf('/') + 1)
+}
+
+function Get-TaggedSizes([string]$text, [string]$tag) {
+    $list = @()
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match ("^\s*" + $tag + "\s+(\d+)\s+(\S+)\s*$")) {
+            $list += [pscustomobject]@{ Size = [int64]$Matches[1]; Path = $Matches[2] }
+        }
+    }
+    return $list
+}
+
+function Get-QnxDataFree {
+    # QNX6 power-safe fs: freed space only shows in df after sync.
+    $r = Invoke-Qnx "sync; df -k /data"
+    $freeKb = $null
+    $line0 = ""
+    foreach ($line in ($r.Out -split "`r?`n")) {
+        $parts = @($line.Trim() -split '\s+')
+        if ($parts.Count -ge 6 -and ($parts[-1] -eq "/data" -or $parts[-1] -eq "/data/")) {
+            if ($parts[3] -match '^\d+$') { $freeKb = [int64]$parts[3]; $line0 = $line.Trim() }
+        }
+    }
+    return @{ FreeKb = $freeKb; Line = $line0 }
+}
+
+function Show-QnxDataFree([string]$prefix = "") {
+    $d = Get-QnxDataFree
+    if ($null -eq $d.FreeKb) {
+        Warn "${prefix}Could not read free space on the VM's /data."
+        return
+    }
+    $mb = [math]::Round($d.FreeKb / 1024, 1)
+    Info "${prefix}VM /data free: $mb MB   ($($d.Line))"
+    if ($d.FreeKb -lt 30720) {
+        Warn "${prefix}Less than 30 MB free on the VM's /data. The next deploy may fail with scp 'write remote ... Failure'."
+    }
+}
+
+function Get-TunnelLoop {
+    # The tunnel window (StarPulseTunnel.ps1) restarts the QNX services whenever its ssh session ends.
+    try {
+        return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.CommandLine -and (
+                    $_.CommandLine -like "*StarPulseTunnel.ps1*" -or
+                    ($_.Name -eq "ssh.exe" -and $_.CommandLine -like "*9200:${DishIp}:9200*"))
+            })
+    } catch { return @() }
+}
+
+function Save-QnxDriveLogs {
+    # Caller has already stopped the QNX services, so the log files are closed.
+    $logs = @(Get-TaggedSizes (Invoke-Qnx $QnxListLogs).Out "SPLOG")
+    if ($logs.Count -eq 0) { Info "No drive logs (/tmp/starpulse_*.jsonl) on the VM."; return }
+
+    $backupDir = Join-Path (Join-Path $env:USERPROFILE "starpulse-logs") (Get-Date -Format "yyyyMMdd_HHmmss")
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    Info "Saving $($logs.Count) drive log(s) from the VM to $backupDir ..."
+    & scp @ScpOpts "root@${QnxIp}:/tmp/starpulse_*.jsonl" ($backupDir + "\") | Out-Null
+    $scpCode = $LASTEXITCODE
+
+    # Re-read remote sizes after the copy; a file is only deleted if the laptop copy has exactly that size.
+    $after = @{}
+    foreach ($r in @(Get-TaggedSizes (Invoke-Qnx $QnxListLogs).Out "SPLOG")) { $after[$r.Path] = $r.Size }
+    $verified = @()
+    foreach ($l in $logs) {
+        $local = Join-Path $backupDir (Get-Leaf $l.Path)
+        $name = Get-Leaf $l.Path
+        if ((Test-Path $local) -and $after.ContainsKey($l.Path) -and ((Get-Item $local).Length -eq $after[$l.Path]) -and ($l.Size -eq $after[$l.Path])) {
+            Info "  saved $name ($(Format-Size $l.Size)), size matches."
+            $verified += $l.Path
+        } else {
+            Warn "  $name was not copied completely (scp exit $scpCode); leaving it on the VM."
+        }
+    }
+    if ($verified.Count -gt 0) {
+        Invoke-Qnx ("rm -f " + ($verified -join " ")) | Out-Null
+        Info "Removed $($verified.Count) backed-up log(s) from the VM."
+    }
+}
+
+function Clear-QnxCrashDumps {
+    $dumps = @(Get-TaggedSizes (Invoke-Qnx 'for f in /data/var/dumper/*.core; do if [ -f "$f" ]; then echo "SPDUMP $(wc -c < "$f" | tr -d '' '') $f"; rm -f "$f"; fi; done').Out "SPDUMP")
+    if ($dumps.Count -eq 0) { Info "No crash dumps in /data/var/dumper."; return }
+    foreach ($d in $dumps) {
+        Info "Crash dump removed: $(Get-Leaf $d.Path) ($(Format-Size $d.Size))"
+    }
+}
+
+function Clear-QnxStaleTmp {
+    # Old Dec 3 copies in the /tmp root only. Never touches /tmp/starpulse/ or keep_files.
+    $cmd = 'cd /tmp || exit 0; for n in jitter_bench outage_monitor starlink_rm vehicle_rm rt_path_bench outage_monitor.log starlink_rm.log vehicle_rm.log; do if [ -e "$n" ] && [ ! -d "$n" ]; then echo "SPSTALE $n"; rm -f "$n"; fi; done'
+    $names = @()
+    foreach ($line in ((Invoke-Qnx $cmd).Out -split "`r?`n")) {
+        if ($line -match '^\s*SPSTALE\s+(\S+)\s*$') { $names += $Matches[1] }
+    }
+    if ($names.Count -gt 0) { Info "Removed stale copies in /tmp (not /tmp/starpulse): $($names -join ', ')" }
+}
+
 if (-not $RepoDir) {
     $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 }
@@ -280,20 +398,41 @@ try {
             if ((Test-Path $f) -and ((Get-Item $f).LastWriteTime -gt $st)) { $newer = $true }
         }
     }
-    if ($ForceDeploy -or $freshBoot -or -not $have -or $newer) {
-        $local = @()
-        foreach ($b in ($Bins + @("jitter_bench", "rt_path_bench"))) {
-            $f = Join-Path $RepoDir "bin\$b"
-            if (Test-Path $f) { $local += $f }
-        }
-        if ($local.Count -lt $Bins.Count) {
-            Warn "bin\ is missing binaries (need starlink_rm, vehicle_rm, outage_monitor). Run make with the SDP env."
-            exit 4
-        }
+    $needDeploy = [bool]($ForceDeploy -or $freshBoot -or -not $have -or $newer)
+    $local = @()
+    foreach ($b in ($Bins + @("jitter_bench", "rt_path_bench"))) {
+        $f = Join-Path $RepoDir "bin\$b"
+        if (Test-Path $f) { $local += $f }
+    }
+    if ($needDeploy -and $local.Count -lt $Bins.Count) {
+        Warn "bin\ is missing binaries (need starlink_rm, vehicle_rm, outage_monitor). Run make with the SDP env."
+        exit 4
+    }
+
+    # VM disk housekeeping. Drive logs are only rotated when the QNX services will be (re)started:
+    # by a deploy (which slays them) or by step 6 opening the tunnel window. If the tunnel window is
+    # already running and no deploy is needed, the services and their open logs are left alone.
+    $tunnelLoop = @(Get-TunnelLoop)
+    if ($needDeploy -or $tunnelLoop.Count -eq 0) {
+        Invoke-Qnx $QnxSlay | Out-Null
+        Save-QnxDriveLogs
+    } else {
+        Info "Tunnel window is running and no deploy is needed; leaving the drive logs on the VM."
+    }
+    Clear-QnxCrashDumps
+    Clear-QnxStaleTmp
+    Show-QnxDataFree
+
+    if ($needDeploy) {
         Say "    Deploying to /tmp/starpulse on QNX ..."
         Invoke-Qnx "slay starlink_rm >/dev/null 2>&1; slay vehicle_rm >/dev/null 2>&1; slay outage_monitor >/dev/null 2>&1; mkdir -p /tmp/starpulse" | Out-Null
         & scp -c aes128-ctr -o MACs=hmac-sha2-256 -o BatchMode=yes @local "root@${QnxIp}:/tmp/starpulse/"
-        if ($LASTEXITCODE -ne 0) { Warn "scp failed; see the message above."; exit 5 }
+        if ($LASTEXITCODE -ne 0) {
+            Warn "scp failed; see the message above."
+            Show-QnxDataFree "After failed deploy: "
+            Warn "If /data is nearly full, the VM disk is probably full (crash dumps or drive logs)."
+            exit 5
+        }
         Invoke-Qnx "chmod +x /tmp/starpulse/*" | Out-Null
         Set-Content -Path $stamp -Value (Get-Date -Format o)
         Say "    Deployed."
