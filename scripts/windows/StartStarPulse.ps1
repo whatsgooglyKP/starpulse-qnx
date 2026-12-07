@@ -129,7 +129,7 @@ function Invoke-Qnx([string]$Command) {
 # the step 5 scp failed with "write remote ... Failure". These helpers free that space safely.
 
 # Remote size listing: one "SPLOG <bytes> <path>" / "SPDUMP <bytes> <path>" line per file.
-$QnxListLogs = 'for f in /tmp/starpulse_*.jsonl; do if [ -f "$f" ]; then echo "SPLOG $(wc -c < "$f" | tr -d '' '') $f"; fi; done'
+$QnxListLogs = 'for f in /tmp/starpulse_*.jsonl /tmp/starpulse_drive_capture.jsonl.prev; do if [ -f "$f" ]; then echo "SPLOG $(wc -c < "$f" | tr -d '' '') $f"; fi; done'
 $QnxSlay = 'slay starlink_rm >/dev/null 2>&1; slay vehicle_rm >/dev/null 2>&1; slay outage_monitor >/dev/null 2>&1; sleep 1'
 $ScpOpts = @("-c", "aes128-ctr", "-o", "MACs=hmac-sha2-256", "-o", "BatchMode=yes")
 
@@ -202,24 +202,37 @@ function Save-QnxDriveLogs {
     Info "Saving $($logs.Count) drive log(s) from the VM to $backupDir ..."
     & scp @ScpOpts "root@${QnxIp}:/tmp/starpulse_*.jsonl" ($backupDir + "\") | Out-Null
     $scpCode = $LASTEXITCODE
+    if (@($logs | Where-Object { (Get-Leaf $_.Path) -eq "starpulse_drive_capture.jsonl.prev" }).Count -gt 0) {
+        & scp @ScpOpts "root@${QnxIp}:/tmp/starpulse_drive_capture.jsonl.prev" ($backupDir + "\") | Out-Null
+        if ($LASTEXITCODE -ne 0) { $scpCode = $LASTEXITCODE }
+    }
 
     # Re-read remote sizes after the copy; a file is only deleted if the laptop copy has exactly that size.
     $after = @{}
     foreach ($r in @(Get-TaggedSizes (Invoke-Qnx $QnxListLogs).Out "SPLOG")) { $after[$r.Path] = $r.Size }
-    $verified = @()
+    # Only these are deleted after a verified backup. starpulse_drive_reports.jsonl is backed up but kept
+    # on the VM: outage_monitor reloads the Drive Reports from it at startup (shown on the dashboard).
+    $deletable = @("starpulse_drive_capture.jsonl", "starpulse_drive_capture.jsonl.prev", "starpulse_blackbox.jsonl")
+    $toDelete = @()
     foreach ($l in $logs) {
         $local = Join-Path $backupDir (Get-Leaf $l.Path)
         $name = Get-Leaf $l.Path
         if ((Test-Path $local) -and $after.ContainsKey($l.Path) -and ((Get-Item $local).Length -eq $after[$l.Path]) -and ($l.Size -eq $after[$l.Path])) {
-            Info "  saved $name ($(Format-Size $l.Size)), size matches."
-            $verified += $l.Path
+            if ($deletable -contains $name) {
+                Info "  saved $name ($(Format-Size $l.Size)), size matches."
+                $toDelete += $l.Path
+            } elseif ($name -eq "starpulse_drive_reports.jsonl") {
+                Info "  saved $name ($(Format-Size $l.Size)), size matches; kept on the VM for the dashboard Drive Reports."
+            } else {
+                Info "  saved $name ($(Format-Size $l.Size)), size matches; kept on the VM."
+            }
         } else {
             Warn "  $name was not copied completely (scp exit $scpCode); leaving it on the VM."
         }
     }
-    if ($verified.Count -gt 0) {
-        Invoke-Qnx ("rm -f " + ($verified -join " ")) | Out-Null
-        Info "Removed $($verified.Count) backed-up log(s) from the VM."
+    if ($toDelete.Count -gt 0) {
+        Invoke-Qnx ("rm -f " + ($toDelete -join " ")) | Out-Null
+        Info "Removed $($toDelete.Count) backed-up log(s) from the VM."
     }
 }
 
