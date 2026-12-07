@@ -389,12 +389,6 @@ Other flags: `--slow-samples 40` (250 ms samples), `--period-us 1000`, `--load-t
 
 **Be honest about what this shows.** QNX here runs inside a VirtualBox VM on a Windows laptop, and Windows schedules the VM. The bands order work *inside* QNX, and the numbers are QNX-in-VM numbers. They are not a hard real-time guarantee for the laptop. A latency floor near the kernel tick (printed as `ClockPeriod`) is timer granularity, not scheduling delay.
 
-**Measured output (QNX 8.0 VM):** _not yet recorded. Paste the table from `./rt_path_bench --samples 2000` here, with the date and the VM's CPU count._
-
-```text
-(placeholder for Kevin's measured rt_path_bench output)
-```
-
 ---
 
 ## Step 5 — Laptop Wi-Fi relay, web HUD, and Pixel 10 app

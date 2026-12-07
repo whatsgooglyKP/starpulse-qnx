@@ -251,12 +251,6 @@ Other flags: `--slow-samples 40` (250 ms samples), `--period-us 1000`, `--load-t
 
 **Be honest about what this shows.** QNX here runs inside a VirtualBox VM on a Windows laptop, and Windows schedules the VM. The bands order work *inside* QNX, and the numbers are QNX-in-VM numbers. They are not a hard real-time guarantee for the laptop. A latency floor near the kernel tick (printed as `ClockPeriod`) is timer granularity, not scheduling delay.
 
-**Measured output (QNX 8.0 VM):** _not yet recorded. Paste the table from `./rt_path_bench --samples 2000` here, with the date and the VM's CPU count._
-
-```text
-(placeholder for Kevin's measured rt_path_bench output)
-```
-
 ## Pixel 10 ↔ QNX over Wi-Fi: `scripts/laptop_relay.py`
 
 The VM is on the VirtualBox host-only network (`192.168.56.101`), and the phone is on the Starlink Wi-Fi. Run the relay on the laptop (Python 3, no dependencies), or let `StartStarPulse.bat` start it. The Pixel app finds the relay by itself: it broadcasts `STARPULSE_DISCOVER` to UDP 9203 and the relay answers, so the phone uses the address the reply came from (the laptop's Starlink Wi-Fi IP, never a VirtualBox or Hyper-V adapter). You can still type the laptop's Wi-Fi IPv4 (`python scripts\laptop_relay.py --print-wifi-ip`).
