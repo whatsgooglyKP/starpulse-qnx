@@ -452,7 +452,7 @@ On first launch:
 
 ### What a real road test looks like
 
-On December 3, 2026 we ran this exact stack in a **2017 Nissan Murano** with the Mini on the roof rack, the QNX 8.0 VM on the laptop, and the companion app on a Pixel 10. Verified live output:
+On December 3, 2026 we ran this exact stack in a car with the Mini on the roof rack, the QNX 8.0 VM on the laptop, and the companion app on a Pixel 10. Verified live output:
 
 - Speed up to **53.0 mph**, with the monochrome Camry-style dial tracking GPS.
 - Starlink pop ping **20–37 ms**, including stretches at **20–24 ms** and **0.0% drop** at 53 mph.
