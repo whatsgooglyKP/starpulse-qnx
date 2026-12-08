@@ -107,20 +107,109 @@ function Get-WifiIp {
     return $null
 }
 
+# ConnectTimeout caps the TCP connect; ServerAlive* drops a session that stops answering
+# (about 5 s x 2). Neither helps when the VM answers but a remote command (e.g. sync) hangs,
+# so Invoke-NativeTimed also kills the ssh/scp process after a hard time limit.
 $SshOpts = @("-c", "aes128-ctr", "-o", "MACs=hmac-sha2-256", "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new")
+    "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+    "-o", "StrictHostKeyChecking=accept-new")
+$SshTimeoutSec = 20        # default hard limit for one ssh command
+$SshSyncTimeoutSec = 60    # "sync; df" can be slow on the QNX6 power-safe filesystem
+$ScpTimeoutSec = 120       # copying binaries or drive logs can legitimately take a while
+$TimeoutExitCode = 124     # same convention as GNU timeout
 
-function Invoke-Qnx([string]$Command) {
-    $out = & ssh @SshOpts "root@$QnxIp" $Command 2>&1 | Out-String
-    $code = $LASTEXITCODE
-    if ($out -match "REMOTE HOST IDENTIFICATION HAS CHANGED") {
+# Quote one argument the way CommandLineToArgvW / the C runtime parse it.
+function ConvertTo-NativeArg([string]$a) {
+    if ([string]::IsNullOrEmpty($a)) { return '""' }
+    if ($a -notmatch '[\s"]') { return $a }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    foreach ($ch in $a.ToCharArray()) {
+        if ($ch -eq '\') { $bs++; continue }
+        if ($ch -eq '"') { [void]$sb.Append('\' * (2 * $bs + 1)); [void]$sb.Append('"'); $bs = 0; continue }
+        if ($bs -gt 0) { [void]$sb.Append('\' * $bs); $bs = 0 }
+        [void]$sb.Append($ch)
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\' * (2 * $bs)) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Stop-NativeTree([System.Diagnostics.Process]$p) {
+    try {
+        if ($env:OS -eq "Windows_NT") {
+            & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
+        }
+    } catch { }
+    try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+}
+
+# Runs ssh/scp/... with a hard time limit and captures stdout+stderr (like "2>&1 | Out-String").
+# Returns @{ Code; Out; TimedOut }. On timeout the process tree is killed and Code is 124.
+function Invoke-NativeTimed([string]$Exe, [string[]]$Arguments, [int]$TimeoutSec = 20) {
+    $exePath = $Exe
+    $cmd = Get-Command $Exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { $exePath = $cmd.Source }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exePath
+    $psi.Arguments = (@($Arguments | ForEach-Object { ConvertTo-NativeArg $_ }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
+    $psi.CreateNoWindow = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        [void]$p.Start()
+    } catch {
+        return @{ Code = 127; Out = "Could not start ${Exe}: $($_.Exception.Message)"; TimedOut = $false }
+    }
+    try { $p.StandardInput.Close() } catch { }
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $timedOut = $false
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        $timedOut = $true
+        Stop-NativeTree $p
+        [void]$p.WaitForExit(5000)
+    } else {
+        $p.WaitForExit()   # let the redirected output finish flushing
+    }
+    $out = ""
+    $err = ""
+    try { if ($outTask.Wait(5000)) { $out = $outTask.Result } } catch { }
+    try { if ($errTask.Wait(5000)) { $err = $errTask.Result } } catch { }
+    $text = $out
+    if ($err) {
+        if ($text -and -not $text.EndsWith("`n")) { $text += "`n" }
+        $text += $err
+    }
+    if ($text -and -not $text.EndsWith("`n")) { $text += "`n" }   # Out-String always ends with a newline
+    $code = $TimeoutExitCode
+    if (-not $timedOut) {
+        try { $code = $p.ExitCode } catch { $code = 1 }
+    }
+    try { $p.Dispose() } catch { }
+    return @{ Code = $code; Out = $text; TimedOut = $timedOut }
+}
+
+function Invoke-Qnx([string]$Command, [int]$TimeoutSec = $SshTimeoutSec) {
+    $args1 = @($SshOpts) + @("root@$QnxIp", $Command)
+    $r = Invoke-NativeTimed "ssh" $args1 $TimeoutSec
+    if (-not $r.TimedOut -and $r.Out -match "REMOTE HOST IDENTIFICATION HAS CHANGED") {
         # The VM image was rebuilt and got a new host key. It is our own host-only VM, so refresh it.
         Warn "The QNX VM has a new ssh host key; replacing the old one for $QnxIp in known_hosts."
-        & ssh-keygen -R $QnxIp | Out-Null
-        $out = & ssh @SshOpts "root@$QnxIp" $Command 2>&1 | Out-String
-        $code = $LASTEXITCODE
+        $r = Invoke-NativeTimed "ssh-keygen" @("-R", $QnxIp) 15
+        $r = Invoke-NativeTimed "ssh" $args1 $TimeoutSec
     }
-    return @{ Code = $code; Out = $out }
+    return @{ Code = $r.Code; Out = $r.Out; TimedOut = [bool]$r.TimedOut }
+}
+
+function Invoke-QnxScp([string[]]$Sources, [string]$Destination, [int]$TimeoutSec = $ScpTimeoutSec) {
+    $args1 = @($ScpOpts) + @($Sources) + @($Destination)
+    return Invoke-NativeTimed "scp" $args1 $TimeoutSec
 }
 
 # ---------------------------------------------------------------- VM disk housekeeping (step 5)
@@ -131,7 +220,8 @@ function Invoke-Qnx([string]$Command) {
 # Remote size listing: one "SPLOG <bytes> <path>" / "SPDUMP <bytes> <path>" line per file.
 $QnxListLogs = 'for f in /tmp/starpulse_*.jsonl /tmp/starpulse_drive_capture.jsonl.prev; do if [ -f "$f" ]; then echo "SPLOG $(wc -c < "$f" | tr -d '' '') $f"; fi; done'
 $QnxSlay = 'slay starlink_rm >/dev/null 2>&1; slay vehicle_rm >/dev/null 2>&1; slay outage_monitor >/dev/null 2>&1; sleep 1'
-$ScpOpts = @("-c", "aes128-ctr", "-o", "MACs=hmac-sha2-256", "-o", "BatchMode=yes")
+$ScpOpts = @("-c", "aes128-ctr", "-o", "MACs=hmac-sha2-256", "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2")
 
 function Format-Size([int64]$bytes) {
     if ($bytes -ge 1048576) { return ("{0:N1} MB" -f ($bytes / 1048576)) }
@@ -156,7 +246,7 @@ function Get-TaggedSizes([string]$text, [string]$tag) {
 
 function Get-QnxDataFree {
     # QNX6 power-safe fs: freed space only shows in df after sync.
-    $r = Invoke-Qnx "sync; df -k /data"
+    $r = Invoke-Qnx "sync; df -k /data" $SshSyncTimeoutSec
     $freeKb = $null
     $line0 = ""
     foreach ($line in ($r.Out -split "`r?`n")) {
@@ -165,13 +255,14 @@ function Get-QnxDataFree {
             if ($parts[3] -match '^\d+$') { $freeKb = [int64]$parts[3]; $line0 = $line.Trim() }
         }
     }
-    return @{ FreeKb = $freeKb; Line = $line0 }
+    return @{ FreeKb = $freeKb; Line = $line0; TimedOut = [bool]$r.TimedOut }
 }
 
 function Show-QnxDataFree([string]$prefix = "") {
     $d = Get-QnxDataFree
     if ($null -eq $d.FreeKb) {
-        Warn "${prefix}Could not read free space on the VM's /data."
+        if ($d.TimedOut) { Warn "${prefix}Checking free space on the VM's /data timed out after $SshSyncTimeoutSec s; continuing." }
+        else { Warn "${prefix}Could not read free space on the VM's /data." }
         return
     }
     $mb = [math]::Round($d.FreeKb / 1024, 1)
@@ -192,24 +283,41 @@ function Get-TunnelLoop {
     } catch { return @() }
 }
 
+function Get-QnxDriveLogsWithData {
+    # Lists the drive logs on the VM and returns only those with data (size > 0).
+    # Returns @{ Ok = $false } if the VM did not answer in time.
+    $r = Invoke-Qnx $QnxListLogs
+    if ($r.TimedOut) {
+        Warn "Checking the drive logs on the VM timed out after $SshTimeoutSec s; skipping the log backup."
+        return @{ Ok = $false; Logs = @() }
+    }
+    $logs = @(Get-TaggedSizes $r.Out "SPLOG" | Where-Object { $_.Size -gt 0 })
+    return @{ Ok = $true; Logs = $logs }
+}
+
 function Save-QnxDriveLogs {
     # Caller has already stopped the QNX services, so the log files are closed.
-    $logs = @(Get-TaggedSizes (Invoke-Qnx $QnxListLogs).Out "SPLOG")
-    if ($logs.Count -eq 0) { Info "No drive logs (/tmp/starpulse_*.jsonl) on the VM."; return }
+    # Lists the logs again so the sizes are from after the services were stopped.
+    # Only drive logs with data (size > 0) are backed up.
+    $listed = Get-QnxDriveLogsWithData
+    if (-not $listed.Ok) { return }
+    $logs = @($listed.Logs)
+    if ($logs.Count -eq 0) { Info "No new drive logs on the VM; skipping backup."; return }
 
     $backupDir = Join-Path (Join-Path $env:USERPROFILE "starpulse-logs") (Get-Date -Format "yyyyMMdd_HHmmss")
     New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
     Info "Saving $($logs.Count) drive log(s) from the VM to $backupDir ..."
-    & scp @ScpOpts "root@${QnxIp}:/tmp/starpulse_*.jsonl" ($backupDir + "\") | Out-Null
-    $scpCode = $LASTEXITCODE
-    if (@($logs | Where-Object { (Get-Leaf $_.Path) -eq "starpulse_drive_capture.jsonl.prev" }).Count -gt 0) {
-        & scp @ScpOpts "root@${QnxIp}:/tmp/starpulse_drive_capture.jsonl.prev" ($backupDir + "\") | Out-Null
-        if ($LASTEXITCODE -ne 0) { $scpCode = $LASTEXITCODE }
-    }
+    # Copy only the files that have data (named one by one, so empty 0 B files are not copied).
+    $sources = @($logs | ForEach-Object { "root@${QnxIp}:$($_.Path)" })
+    $scpRes = Invoke-QnxScp $sources ($backupDir + [System.IO.Path]::DirectorySeparatorChar)
+    $scpCode = $scpRes.Code
+    if ($scpRes.TimedOut) { Warn "Copying drive logs from the VM timed out after $ScpTimeoutSec s." }
 
     # Re-read remote sizes after the copy; a file is only deleted if the laptop copy has exactly that size.
     $after = @{}
-    foreach ($r in @(Get-TaggedSizes (Invoke-Qnx $QnxListLogs).Out "SPLOG")) { $after[$r.Path] = $r.Size }
+    $afterRes = Invoke-Qnx $QnxListLogs
+    if ($afterRes.TimedOut) { Warn "Re-checking drive log sizes on the VM timed out; leaving the logs on the VM." }
+    foreach ($r in @(Get-TaggedSizes $afterRes.Out "SPLOG")) { $after[$r.Path] = $r.Size }
     # Only these are deleted after a verified backup. starpulse_drive_reports.jsonl is backed up but kept
     # on the VM: outage_monitor reloads the Drive Reports from it at startup (shown on the dashboard).
     $deletable = @("starpulse_drive_capture.jsonl", "starpulse_drive_capture.jsonl.prev", "starpulse_blackbox.jsonl")
@@ -226,18 +334,23 @@ function Save-QnxDriveLogs {
             } else {
                 Info "  saved $name ($(Format-Size $l.Size)), size matches; kept on the VM."
             }
+        } elseif ($afterRes.TimedOut) {
+            Warn "  could not confirm the size of $name on the VM; leaving it on the VM."
         } else {
             Warn "  $name was not copied completely (scp exit $scpCode); leaving it on the VM."
         }
     }
     if ($toDelete.Count -gt 0) {
-        Invoke-Qnx ("rm -f " + ($toDelete -join " ")) | Out-Null
-        Info "Removed $($toDelete.Count) backed-up log(s) from the VM."
+        $rm = Invoke-Qnx ("rm -f " + ($toDelete -join " "))
+        if ($rm.TimedOut) { Warn "Removing backed-up logs from the VM timed out; they may still be on the VM." }
+        else { Info "Removed $($toDelete.Count) backed-up log(s) from the VM." }
     }
 }
 
 function Clear-QnxCrashDumps {
-    $dumps = @(Get-TaggedSizes (Invoke-Qnx 'for f in /data/var/dumper/*.core; do if [ -f "$f" ]; then echo "SPDUMP $(wc -c < "$f" | tr -d '' '') $f"; rm -f "$f"; fi; done').Out "SPDUMP")
+    $r = Invoke-Qnx 'for f in /data/var/dumper/*.core; do if [ -f "$f" ]; then echo "SPDUMP $(wc -c < "$f" | tr -d '' '') $f"; rm -f "$f"; fi; done'
+    if ($r.TimedOut) { Warn "Checking crash dumps in /data/var/dumper timed out after $SshTimeoutSec s; continuing."; return }
+    $dumps = @(Get-TaggedSizes $r.Out "SPDUMP")
     if ($dumps.Count -eq 0) { Info "No crash dumps in /data/var/dumper."; return }
     foreach ($d in $dumps) {
         Info "Crash dump removed: $(Get-Leaf $d.Path) ($(Format-Size $d.Size))"
@@ -248,7 +361,9 @@ function Clear-QnxStaleTmp {
     # Old Dec 3 copies in the /tmp root only. Never touches /tmp/starpulse/ or keep_files.
     $cmd = 'cd /tmp || exit 0; for n in jitter_bench outage_monitor starlink_rm vehicle_rm rt_path_bench outage_monitor.log starlink_rm.log vehicle_rm.log; do if [ -e "$n" ] && [ ! -d "$n" ]; then echo "SPSTALE $n"; rm -f "$n"; fi; done'
     $names = @()
-    foreach ($line in ((Invoke-Qnx $cmd).Out -split "`r?`n")) {
+    $r = Invoke-Qnx $cmd
+    if ($r.TimedOut) { Warn "Removing stale copies in /tmp timed out after $SshTimeoutSec s; continuing." }
+    foreach ($line in ($r.Out -split "`r?`n")) {
         if ($line -match '^\s*SPSTALE\s+(\S+)\s*$') { $names += $Matches[1] }
     }
     if ($names.Count -gt 0) { Info "Removed stale copies in /tmp (not /tmp/starpulse): $($names -join ', ')" }
@@ -386,6 +501,7 @@ if (-not $sshUp) {
 $probe = Invoke-Qnx "echo STARPULSE_OK"
 if ($probe.Out -notmatch "STARPULSE_OK") {
     Warn "ssh root@$QnxIp did not log in without a password:"
+    if ($probe.TimedOut) { Info "ssh did not finish within $SshTimeoutSec s and was stopped." }
     Info ($probe.Out.Trim())
     Info "Run once in cmd:  ssh -c aes128-ctr -o MACs=hmac-sha2-256 root@$QnxIp   (accept the key), then rerun."
     exit 3
@@ -427,8 +543,18 @@ try {
     # already running and no deploy is needed, the services and their open logs are left alone.
     $tunnelLoop = @(Get-TunnelLoop)
     if ($needDeploy -or $tunnelLoop.Count -eq 0) {
-        Invoke-Qnx $QnxSlay | Out-Null
-        Save-QnxDriveLogs
+        # Look before stopping anything: the services are only stopped for the backup if a log has data.
+        # (A deploy stops them again below; step 6's tunnel window stops and restarts them when it opens.)
+        $driveLogs = Get-QnxDriveLogsWithData
+        if ($driveLogs.Ok) {
+            if (@($driveLogs.Logs).Count -gt 0) {
+                $slay = Invoke-Qnx $QnxSlay
+                if ($slay.TimedOut) { Warn "Stopping the QNX services before the log backup timed out; continuing." }
+                Save-QnxDriveLogs
+            } else {
+                Info "No new drive logs on the VM; skipping backup."
+            }
+        }
     } else {
         Info "Tunnel window is running and no deploy is needed; leaving the drive logs on the VM."
     }
@@ -439,14 +565,17 @@ try {
     if ($needDeploy) {
         Say "    Deploying to /tmp/starpulse on QNX ..."
         Invoke-Qnx "slay starlink_rm >/dev/null 2>&1; slay vehicle_rm >/dev/null 2>&1; slay outage_monitor >/dev/null 2>&1; mkdir -p /tmp/starpulse" | Out-Null
-        & scp -c aes128-ctr -o MACs=hmac-sha2-256 -o BatchMode=yes @local "root@${QnxIp}:/tmp/starpulse/"
-        if ($LASTEXITCODE -ne 0) {
-            Warn "scp failed; see the message above."
+        $dep = Invoke-QnxScp @local "root@${QnxIp}:/tmp/starpulse/"
+        if ($dep.Out.Trim()) { Write-Host $dep.Out.TrimEnd() }
+        if ($dep.Code -ne 0) {
+            if ($dep.TimedOut) { Warn "scp timed out after $ScpTimeoutSec s and was stopped." }
+            else { Warn "scp failed; see the message above." }
             Show-QnxDataFree "After failed deploy: "
             Warn "If /data is nearly full, the VM disk is probably full (crash dumps or drive logs)."
             exit 5
         }
-        Invoke-Qnx "chmod +x /tmp/starpulse/*" | Out-Null
+        $chmod = Invoke-Qnx "chmod +x /tmp/starpulse/*"
+        if ($chmod.TimedOut) { Warn "Setting execute permission on the QNX binaries timed out; check the tunnel window." }
         Set-Content -Path $stamp -Value (Get-Date -Format o)
         Say "    Deployed."
     } else {
