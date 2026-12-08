@@ -52,7 +52,7 @@ class NominatimRoadNamer(
     @Synchronized
     fun cached(lat: Double, lon: Double): String? = cache[key(lat, lon)]
 
-    /** County and state (e.g. "Lake County, FL") from an earlier lookup of this point; cache only. */
+    /** County and state (e.g. "Test County, FL") from an earlier lookup of this point; cache only. */
     @Synchronized
     fun cachedCounty(lat: Double, lon: Double): String? = cache[COUNTY_PREFIX + key(lat, lon)]
 
@@ -136,7 +136,7 @@ class NominatimRoadNamer(
         const val COUNTY_PREFIX = "county:"
         private const val MIN_REQUEST_MS = 200L
 
-        /** "Lake County, FL" from a Nominatim reply (county + ISO 3166-2 state code); null when absent. */
+        /** "Test County, FL" from a Nominatim reply (county + ISO 3166-2 state code); null when absent. */
         fun county(o: JSONObject): String? {
             val a = o.optJSONObject("address") ?: return null
             val c = a.optString("county").takeIf { it.isNotBlank() } ?: return null

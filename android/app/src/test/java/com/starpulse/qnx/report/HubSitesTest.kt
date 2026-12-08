@@ -24,7 +24,7 @@ class HubSitesTest {
 
     private fun cleanDrive(id: String, start: Long, ping: Float = 35f): DriveIncidents {
         val ticks = (0 until 300).map { i ->
-            ReportTick(start + i * 1_000L, true, ping, 0f, 0.001f, false, null, null, 40f, 28.80 + i * 0.0001, -81.68, "test")
+            ReportTick(start + i * 1_000L, true, ping, 0f, 0.001f, false, null, null, 40f, 28.80 + i * 0.0001, 98.32, "test")
         }
         return DriveIncidents(id, start, emptyList(), ticks.map { LatLon(it.latitude!!, it.longitude!!) }, ticks)
     }
@@ -39,7 +39,7 @@ class HubSitesTest {
         assertEquals(2, c.drives.size)
         assertEquals(c.samples, c.clean)
         assertEquals(1.0, c.connectedFraction!!, 0.0)
-        assertEquals(HubSites.cellOf(28.8, -81.68), HubSites.cellOf(28.8000001, -81.6800001))
+        assertEquals(HubSites.cellOf(28.8, 98.32), HubSites.cellOf(28.8000001, 98.3199999))
     }
 
     @Test
@@ -70,8 +70,8 @@ class HubSitesTest {
 
     @Test
     fun hubIntro_namesCountyOnlyWhenKnown() {
-        assertTrue(ReportSections.hubIntro("Lake County, FL").endsWith("e.g. across Lake County, FL."))
-        assertFalse(ReportSections.hubIntro(null).contains("Lake"))
+        assertTrue(ReportSections.hubIntro("Test County, FL").endsWith("e.g. across Test County, FL."))
+        assertFalse(ReportSections.hubIntro(null).contains("Test County"))
         assertTrue(ReportSections.hubIntro(null).contains("could host free public Wi-Fi"))
     }
 }

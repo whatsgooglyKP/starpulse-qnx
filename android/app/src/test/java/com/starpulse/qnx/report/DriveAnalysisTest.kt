@@ -20,7 +20,7 @@ class DriveAnalysisTest {
 
     /** Straight line north at ~0.0001 deg lat (~11 m) per 250 ms tick. */
     private fun line(n: Int, t0: Long = 1_000_000L, f: (Int) -> ReportTick.() -> ReportTick = { { this } }): List<ReportTick> =
-        (0 until n).map { i -> tick(t0 + i * 250L, lat = 28.80 + i * 0.0001, lon = -81.68).let { f(i)(it) } }
+        (0 until n).map { i -> tick(t0 + i * 250L, lat = 28.80 + i * 0.0001, lon = 98.32).let { f(i)(it) } }
 
     @Test
     fun linkDrop_hasDurationPlaceAndPeakObstruction() {
@@ -75,7 +75,7 @@ class DriveAnalysisTest {
     @Test
     fun attachPositions_usesNearestFixWithinGap() {
         val noGps = listOf(tick(1_000L), tick(50_000L))
-        val fixes = listOf(tick(2_000L, lat = 28.9, lon = -81.7))
+        val fixes = listOf(tick(2_000L, lat = 28.9, lon = 98.3))
         val out = DriveAnalysis.attachPositions(noGps, fixes, maxGapMs = 10_000L)
         assertEquals(28.9, out[0].latitude!!, 0.0)
         assertNull(out[1].latitude)
@@ -133,9 +133,9 @@ class DriveAnalysisTest {
     @Test
     fun scoring_relayGapIsCapped() {
         val ticks = listOf(
-            tick(0L, connected = true, lat = 28.8, lon = -81.7),
-            tick(1_000L, connected = false, lat = 28.8001, lon = -81.7),
-            tick(61_000L, connected = true, lat = 28.8002, lon = -81.7), // 60 s relay gap
+            tick(0L, connected = true, lat = 28.8, lon = 98.3),
+            tick(1_000L, connected = false, lat = 28.8001, lon = 98.3),
+            tick(61_000L, connected = true, lat = 28.8002, lon = 98.3), // 60 s relay gap
         )
         val s = DriveAnalysis.scoreSegments(ticks).single()
         assertEquals(DriveAnalysis.MAX_TICK_MS / 1000.0, s.disconnectedSec, 1e-9)
@@ -143,7 +143,7 @@ class DriveAnalysisTest {
 
     @Test
     fun projectAndBearing_roundTrip() {
-        val a = LatLon(28.85, -81.68)
+        val a = LatLon(28.85, 98.32)
         val b = DriveAnalysis.project(a, 0.0, 2.0)
         assertEquals(2.0, DriveAnalysis.milesBetween(a, b), 0.01)
         assertEquals("north", DriveAnalysis.compass(DriveAnalysis.bearingDeg(a, b)))

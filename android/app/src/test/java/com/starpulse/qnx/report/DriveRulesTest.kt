@@ -7,7 +7,7 @@ import org.junit.Test
 class DriveRulesTest {
 
     private fun drop(m: DropMetric, durMs: Long? = 10_000L, peak: Float? = null, obst: Float? = null, t: Long = 1_000L) =
-        SignalDrop(m, t, durMs?.let { t + it }, durMs, 28.9, -81.68, peak, obst, 40f, false, "test")
+        SignalDrop(m, t, durMs?.let { t + it }, durMs, 28.9, 98.32, peak, obst, 40f, false, "test")
 
     private fun facts(
         drops: List<SignalDrop> = emptyList(),
@@ -22,8 +22,8 @@ class DriveRulesTest {
 
     @Test
     fun highObstruction_checksMountAndSkyView() {
-        val out = DriveRules.nextDrive(facts(obstAvg = 6f, obstMax = 18f), "SR-19, Eustis")
-        assertTrue(out.any { it.contains("dish mount") && it.contains("18%") && it.contains("SR-19, Eustis") })
+        val out = DriveRules.nextDrive(facts(obstAvg = 6f, obstMax = 18f), "Test Highway, Test Town")
+        assertTrue(out.any { it.contains("dish mount") && it.contains("18%") && it.contains("Test Highway, Test Town") })
     }
 
     @Test
@@ -63,11 +63,11 @@ class DriveRulesTest {
         val link = drop(DropMetric.LINK, 42_000L, obst = 18f, t = 10_000L)
         val obst = drop(DropMetric.OBSTRUCTION, 40_000L, peak = 18f, t = 11_000L)
         val shortPing = drop(DropMetric.PING, 1_000L, peak = 160f, t = 200_000L)
-        val (f, more) = DriveRules.findings(listOf(link, obst, shortPing), null) { "SR-19, Eustis" }
+        val (f, more) = DriveRules.findings(listOf(link, obst, shortPing), null) { "Test Highway, Test Town" }
         assertEquals(0, more)
         assertEquals(2, f.size)
         assertEquals(
-            "Near SR-19, Eustis, the dish was disconnected for 42 s while obstruction rose to 18%. " + DriveRules.FLAG_SENTENCE,
+            "Near Test Highway, Test Town, the dish was disconnected for 42 s while obstruction rose to 18%. " + DriveRules.FLAG_SENTENCE,
             f[0].text,
         )
         assertTrue(f[0].flagged)
@@ -86,7 +86,7 @@ class DriveRulesTest {
     fun recommendations_thinData_leadsWithRedriveAtOtherTime_andNeverExtendsCorridor() {
         val tz = java.util.TimeZone.getTimeZone("America/New_York")
         val t0 = 1_796_483_100_000L // Fri Dec 5 2026 10:05 EST (morning)
-        val route = (0..100).map { LatLon(28.80 + it * 0.002, -81.68) }
+        val route = (0..100).map { LatLon(28.80 + it * 0.002, 98.32) }
         val ticks = route.mapIndexed { i, p ->
             ReportTick(t0 + i * 1_000L, i !in 40..47, 35f, 0f, 0.002f, false, null, null, 38f, p.lat, p.lon, "test")
         }
@@ -106,8 +106,8 @@ class DriveRulesTest {
 
     @Test
     fun at_formatsNameAndFiveDecimals() {
-        assertEquals("Country Club Dr, Eustis (28.85712, -81.68534)", DriveRules.at("Country Club Dr, Eustis", LatLon(28.857123, -81.685341)))
-        assertEquals("(28.85712, -81.68534)", DriveRules.at("28.85712, -81.68534", LatLon(28.857123, -81.685341)))
+        assertEquals("Test Road, Test Town (28.85712, 98.31466)", DriveRules.at("Test Road, Test Town", LatLon(28.857123, 98.314659)))
+        assertEquals("(28.85712, 98.31466)", DriveRules.at("28.85712, 98.31466", LatLon(28.857123, 98.314659)))
     }
 
     @Test
@@ -119,11 +119,11 @@ class DriveRulesTest {
 
     @Test
     fun nominatimParse() {
-        val o = org.json.JSONObject("""{"name":"","address":{"road":"State Road 19","town":"Umatilla","county":"Lake County"}}""")
-        assertEquals("State Road 19, Umatilla", NominatimRoadNamer.parse(o))
-        assertEquals("28.8528,-81.6851", NominatimRoadNamer.key(28.852812, -81.685149))
-        val c = org.json.JSONObject("""{"address":{"road":"SR 19","county":"Lake County","ISO3166-2-lvl4":"US-FL"}}""")
-        assertEquals("Lake County, FL", NominatimRoadNamer.county(c))
-        assertEquals(null, NominatimRoadNamer.county(org.json.JSONObject("""{"address":{"road":"SR 19"}}""")))
+        val o = org.json.JSONObject("""{"name":"","address":{"road":"Test Highway","town":"Test Town","county":"Test County"}}""")
+        assertEquals("Test Highway, Test Town", NominatimRoadNamer.parse(o))
+        assertEquals("28.8528,98.3149", NominatimRoadNamer.key(28.852812, 98.314851))
+        val c = org.json.JSONObject("""{"address":{"road":"Test Highway","county":"Test County","ISO3166-2-lvl4":"US-FL"}}""")
+        assertEquals("Test County, FL", NominatimRoadNamer.county(c))
+        assertEquals(null, NominatimRoadNamer.county(org.json.JSONObject("""{"address":{"road":"Test Highway"}}""")))
     }
 }

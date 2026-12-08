@@ -33,8 +33,8 @@ def req(port, method, path, body=None, headers=None):
 def report(i, **kw):
     o = {"v": 1, "id": f"test-{i}", "start_ms": 1796483100000 + i * 1000, "stop_ms": 1796484200000 + i * 1000,
          "distance_mi": 13.1, "connected_pct": 95.3, "drop_count": 7, "ping_p50_ms": 36, "ping_p95_ms": 44,
-         "route": [[28.9, -81.68], [28.91, -81.67]], "findings": ["TEST finding"], "next_drive": ["TEST check"],
-         "worst": {"score": 149, "points": [[28.9, -81.68], [28.91, -81.67]]}, "data_label": "TEST DATA"}
+         "route": [[28.9, 98.32], [28.91, 98.33]], "findings": ["TEST finding"], "next_drive": ["TEST check"],
+         "worst": {"score": 149, "points": [[28.9, 98.32], [28.91, 98.33]]}, "data_label": "TEST DATA"}
     o.update(kw)
     return json.dumps(o, separators=(",", ":"))
 

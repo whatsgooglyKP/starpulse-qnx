@@ -12,7 +12,7 @@ Nominatim usage policy (https://operations.osmfoundation.org/policies/nominatim/
 Show "(c) OpenStreetMap contributors" wherever these names appear.
 
 Usage:
-    python scripts/geocode.py 28.8528 -81.6851
+    python scripts/geocode.py 28.8528 98.3149
 """
 import json
 import sys

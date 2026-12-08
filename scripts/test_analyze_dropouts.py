@@ -52,7 +52,7 @@ def relay_capture(path):
             fh.write(json.dumps({"capture": "laptop_relay", "src": "http_starlink", "rx_unix_ms": t + 20,
                                  "frame": dish(t)}) + "\n")
             fh.write(json.dumps({"capture": "laptop_relay", "src": "udp_vehicle", "rx_unix_ms": t,
-                                 "frame": {"lat": 28.5 + i * 1e-5, "lon": -81.5, "spd_mph": 20.0}}) + "\n")
+                                 "frame": {"lat": 28.5 + i * 1e-5, "lon": 98.5, "spd_mph": 20.0}}) + "\n")
 
 
 class AnalyzeTest(unittest.TestCase):

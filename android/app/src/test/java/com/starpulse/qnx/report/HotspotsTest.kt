@@ -13,7 +13,7 @@ class HotspotsTest {
     private val t0 = 1_796_483_100_000L // Fri Dec 5 2026 10:05 EST
 
     private fun tick(t: Long, lat: Double, connected: Boolean = true, ping: Float = 35f, loss: Float = 0f, obs: Float = 0.002f, state: String? = null) =
-        ReportTick(t, connected, ping, loss, obs, obs >= 0.05f, null, null, 40f, lat, -81.68, "test", state)
+        ReportTick(t, connected, ping, loss, obs, obs >= 0.05f, null, null, 40f, lat, 98.32, "test", state)
 
     /** A drive heading north 0.0001°/tick (~11 m per second); [bad] maps tick index -> modifier. */
     private fun drive(id: String, start: Long, bad: (Int, Long, Double) -> ReportTick?): DriveIncidents {

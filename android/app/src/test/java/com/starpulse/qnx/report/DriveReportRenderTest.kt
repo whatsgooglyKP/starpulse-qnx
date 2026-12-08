@@ -110,7 +110,7 @@ class DriveReportRenderTest {
         }
 
         private fun routeFixture(): List<LatLon> {
-            val text = DriveReportRenderTest::class.java.getResource("/fixtures/test_route_sr19.json")!!.readText()
+            val text = DriveReportRenderTest::class.java.getResource("/fixtures/test_route_synthetic.json")!!.readText()
             val arr = JSONObject(text).getJSONArray("coordinates")
             return (0 until arr.length()).map { i -> arr.getJSONArray(i).let { LatLon(it.getDouble(1), it.getDouble(0)) } }
         }

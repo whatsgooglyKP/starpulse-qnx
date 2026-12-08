@@ -114,7 +114,7 @@ class ReportPipelineTimingTest {
                 endpoint = "http://127.0.0.1:${server.port}/reverse",
             )
             val started = System.currentTimeMillis()
-            val names = (0 until 25).map { i -> namer.roadName(28.80 + i * 0.01, -81.68) }
+            val names = (0 until 25).map { i -> namer.roadName(28.80 + i * 0.01, 98.32) }
             val took = System.currentTimeMillis() - started
             assertTrue("took ${took}ms lookups=${namer.networkLookups}", took < 4_000)
             assertTrue(namer.networkLookups in 1..4)
@@ -206,7 +206,7 @@ class ReportPipelineTimingTest {
     private fun closedPort(): Int = ServerSocket(0).use { it.localPort }
 
     private fun geoServer(): TinyHttpServer = TinyHttpServer { path, out ->
-        val body = """{"name":"Test Road","address":{"road":"Test Road","city":"Umatilla","county":"Lake County","ISO3166-2-lvl4":"US-FL"}}""".toByteArray()
+        val body = """{"name":"Test Road","address":{"road":"Test Road","city":"Test Town","county":"Test County","ISO3166-2-lvl4":"US-FL"}}""".toByteArray()
         TinyHttpServer.respond(out, 200, "application/json", body)
     }
 
@@ -274,7 +274,7 @@ class ReportPipelineTimingTest {
         override fun roadName(lat: Double, lon: Double): String? {
             calls++
             keys += NominatimRoadNamer.key(lat, lon)
-            return "Road ${keys.size}, Umatilla"
+            return "Road ${keys.size}, Test Town"
         }
     }
 
@@ -298,7 +298,7 @@ object LargeDriveFixture {
     const val START_MS = 1_796_521_440_000L
     const val DURATION_MS = 11 * 60 * 1000L
     const val LAT0 = 28.8100
-    const val LON0 = -81.6800
+    const val LON0 = 98.3200
     const val SPEED_MPH = 45f
     const val DROP_COUNT = 25
 
