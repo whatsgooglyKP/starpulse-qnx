@@ -800,7 +800,7 @@ try {
     if ($needDeploy) {
         Say "    Deploying to /tmp/starpulse on QNX ..."
         Invoke-Qnx "slay starlink_rm >/dev/null 2>&1; slay vehicle_rm >/dev/null 2>&1; slay outage_monitor >/dev/null 2>&1; mkdir -p /tmp/starpulse" | Out-Null
-        $dep = Invoke-QnxScp @local "root@${QnxIp}:/tmp/starpulse/"
+        $dep = Invoke-QnxScp $local "root@${QnxIp}:/tmp/starpulse/"
         if ($dep.Out.Trim()) { Write-Host $dep.Out.TrimEnd() }
         if ($dep.Code -ne 0) {
             if ($dep.TimedOut) { Warn "scp timed out after $ScpTimeoutSec s and was stopped." }
