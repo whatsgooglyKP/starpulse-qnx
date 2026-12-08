@@ -509,7 +509,11 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
                     BridgeDiscovery.discover(app, timeoutMs = 1_500)?.host?.also { _discoveredHost.value = it }
                 }
                 val remote = withContext(Dispatchers.IO) {
-                    if (host != null) QnxCaptureClient.fetch(host) else RemoteCapture(captureError = "no bridge host set")
+                    if (host != null) {
+                        QnxCaptureClient.fetch(host, sessionStartMs = session.startMs, sessionEndMs = stopMs)
+                    } else {
+                        RemoteCapture(captureError = "no bridge host set")
+                    }
                 }
                 if (!BlackBoxReportBuilder.hasReportableData(
                         remote = remote,

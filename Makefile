@@ -65,7 +65,7 @@ $(VEHICLE_RM): src/vehicle_rm/main.cpp src/common/mini_json.hpp src/common/ipc_p
 	$(CXX) $(CXXFLAGS) -o $@ src/vehicle_rm/main.cpp $(VEHICLE_RM_LIBS)
 
 $(OUTAGE_MONITOR): src/outage_monitor/main.cpp src/outage_monitor/dashboard_html.hpp src/common/mini_json.hpp src/common/qnx_timing.hpp \
-                   src/common/ipc_protocol.hpp src/common/rt_sched.hpp | $(BIN_DIR)
+                   src/common/ipc_protocol.hpp src/common/rt_sched.hpp src/outage_monitor/capture_select.hpp | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(OUTAGE_MONITOR_DEFS) -o $@ src/outage_monitor/main.cpp $(OUTAGE_MONITOR_LIBS)
 
 deploy: all

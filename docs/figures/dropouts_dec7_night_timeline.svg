@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1270" height="720" font-family="Arial, sans-serif">
+<rect width="1270" height="720" fill="#FFFFFF"/>
+<text x="30" y="36" font-size="22" font-weight="bold">Dec 7, 2026 night drive: QNX capture and phone report timeline (EST)</text>
+<text x="30" y="60" font-size="14">No map and no coordinates. QNX ran in a VirtualBox VM on the laptop. Speed is from the Pixel 10 while its stream reached QNX.</text>
+<text x="120" y="123" font-size="14" text-anchor="end">Dish at QNX</text>
+<text x="120" y="178" font-size="14" text-anchor="end">Pixel telemetry</text>
+<text x="120" y="233" font-size="14" text-anchor="end">Quality drops</text>
+<text x="120" y="288" font-size="14" text-anchor="end">Phone session</text>
+<rect x="170.6" y="105" width="1020.8" height="26" fill="#1A73E8"/>
+<rect x="1191.5" y="105" width="4" height="26" fill="#000000"/>
+<rect x="192.5" y="160" width="48.1" height="26" fill="#000000"/>
+<rect x="318.1" y="160" width="17.8" height="26" fill="#000000"/>
+<rect x="377.7" y="160" width="646.1" height="26" fill="#000000"/>
+<rect x="1051.7" y="160" width="119.6" height="26" fill="#000000"/>
+<rect x="180.2" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="200.8" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="220.0" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="227.1" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="227.7" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="232.0" y="215" width="4.9" height="8" fill="#1A73E8"/>
+<rect x="232.0" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="234.3" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="254.9" y="215" width="4.3" height="8" fill="#1A73E8"/>
+<rect x="256.4" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="263.3" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="265.8" y="215" width="4.0" height="8" fill="#1A73E8"/>
+<rect x="272.4" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="276.7" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="279.3" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="280.5" y="215" width="13.5" height="8" fill="#1A73E8"/>
+<rect x="284.5" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="324.8" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="329.6" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="329.9" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="352.0" y="215" width="4.6" height="8" fill="#1A73E8"/>
+<rect x="352.3" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="359.4" y="215" width="4.3" height="8" fill="#1A73E8"/>
+<rect x="365.2" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="367.8" y="215" width="4.1" height="8" fill="#1A73E8"/>
+<rect x="367.8" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="380.2" y="215" width="8.3" height="8" fill="#1A73E8"/>
+<rect x="380.5" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="390.2" y="215" width="26.9" height="8" fill="#1A73E8"/>
+<rect x="396.0" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="403.1" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="412.3" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="417.1" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="418.6" y="215" width="2.9" height="8" fill="#1A73E8"/>
+<rect x="420.6" y="233" width="8.5" height="8" fill="#7BA7F0"/>
+<rect x="425.8" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="427.7" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="488.5" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="490.5" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="499.7" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="670.1" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="813.7" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="817.1" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="817.7" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="859.0" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="860.2" y="215" width="13.4" height="8" fill="#1A73E8"/>
+<rect x="862.7" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="876.2" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="879.3" y="215" width="2.9" height="8" fill="#1A73E8"/>
+<rect x="880.2" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="884.8" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="889.1" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="895.9" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="901.7" y="215" width="4.0" height="8" fill="#1A73E8"/>
+<rect x="911.5" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="912.2" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="920.0" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="920.9" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="929.5" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="930.3" y="215" width="2.5" height="8" fill="#1A73E8"/>
+<rect x="934.6" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="940.3" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="945.5" y="215" width="3.2" height="8" fill="#1A73E8"/>
+<rect x="953.5" y="215" width="4.6" height="8" fill="#1A73E8"/>
+<rect x="979.9" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="980.8" y="215" width="12.8" height="8" fill="#1A73E8"/>
+<rect x="989.6" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="999.9" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1005.4" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1011.1" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1013.9" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1015.4" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1017.9" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1018.5" y="215" width="2.8" height="8" fill="#1A73E8"/>
+<rect x="1022.9" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1035.5" y="215" width="3.9" height="8" fill="#1A73E8"/>
+<rect x="1041.9" y="215" width="2.3" height="8" fill="#1A73E8"/>
+<rect x="1059.9" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1069.4" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1084.1" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1085.1" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1093.4" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1094.9" y="215" width="2.5" height="8" fill="#1A73E8"/>
+<rect x="1100.0" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1108.7" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1109.8" y="215" width="10.0" height="8" fill="#1A73E8"/>
+<rect x="1119.0" y="233" width="8.8" height="8" fill="#7BA7F0"/>
+<rect x="1122.4" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1124.7" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1125.2" y="215" width="2.6" height="8" fill="#1A73E8"/>
+<rect x="1136.8" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1138.1" y="215" width="8.9" height="8" fill="#1A73E8"/>
+<rect x="1152.7" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1167.4" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="1171.9" y="215" width="3.2" height="8" fill="#1A73E8"/>
+<rect x="1172.5" y="224" width="2.0" height="8" fill="#000000"/>
+<rect x="1180.5" y="215" width="2.0" height="8" fill="#1A73E8"/>
+<rect x="164.4" y="270" width="68.8" height="26" fill="#1A73E8"/>
+<rect x="301.9" y="270" width="5.2" height="26" fill="#1A73E8"/>
+<rect x="378.1" y="270" width="788.2" height="26" fill="#1A73E8"/>
+<text x="772.2" y="288" font-size="12" fill="#FFFFFF" text-anchor="middle">5:36:13 to 5:59:08 PM</text>
+<text x="198.8" y="264" font-size="11" text-anchor="middle">5:30-5:32</text>
+<text x="301.9" y="264" font-size="11" text-anchor="middle">5:34</text>
+<line x1="754.8" y1="85" x2="754.8" y2="305" stroke="#000000" stroke-dasharray="5,4" stroke-width="1.5"/>
+<line x1="1176.3" y1="85" x2="1176.3" y2="305" stroke="#1A73E8" stroke-dasharray="2,3" stroke-width="1.5"/>
+<line x1="130" y1="310" x2="1230" y2="310" stroke="#000"/>
+<line x1="164.4" y1="310" x2="164.4" y2="316" stroke="#000"/>
+<text x="164.4" y="332" font-size="13" text-anchor="middle">17:30</text>
+<line x1="336.2" y1="310" x2="336.2" y2="316" stroke="#000"/>
+<text x="336.2" y="332" font-size="13" text-anchor="middle">17:35</text>
+<line x1="508.1" y1="310" x2="508.1" y2="316" stroke="#000"/>
+<text x="508.1" y="332" font-size="13" text-anchor="middle">17:40</text>
+<line x1="680.0" y1="310" x2="680.0" y2="316" stroke="#000"/>
+<text x="680.0" y="332" font-size="13" text-anchor="middle">17:45</text>
+<line x1="851.9" y1="310" x2="851.9" y2="316" stroke="#000"/>
+<text x="851.9" y="332" font-size="13" text-anchor="middle">17:50</text>
+<line x1="1023.8" y1="310" x2="1023.8" y2="316" stroke="#000"/>
+<text x="1023.8" y="332" font-size="13" text-anchor="middle">17:55</text>
+<line x1="1195.6" y1="310" x2="1195.6" y2="316" stroke="#000"/>
+<text x="1195.6" y="332" font-size="13" text-anchor="middle">18:00</text>
+<text x="30" y="372" font-size="14">1  5:30:10 PM: QNX capture starts. Dish live in every capture line until 5:59:52.535 PM; dish uptime rises with the clock (no reboot).</text>
+<text x="30" y="402" font-size="14">2  Pixel stream: 5:30:49-5:32:08, 5:34:28-5:34:54 (phone counter restarted at 0), 5:36:12-5:54:55 (restarted at 1), 5:55:49-5:59:13 PM (same counter continued).</text>
+<text x="30" y="432" font-size="14">3  5:40:30 to 5:47:30 PM: Pixel speed about 0 while the Pixel stream and the dish stayed live at QNX.</text>
+<text x="30" y="462" font-size="14">4  5:47:10.529 PM (dashed black): phone report's last good link. It is exactly where the first 8,000,000 bytes of the capture end (the app's /capture read cap).</text>
+<text x="30" y="492" font-size="14">5  5:59:26 PM (dotted blue): Generate Report, "bridge unreachable".  5:59:52.779 PM: black box STARLINK_DROP, dish document awaiting_live_dish.</text>
+<rect x="30" y="545" width="22" height="14" fill="#1A73E8"/><text x="58" y="557" font-size="13">dish live / packet loss / phone session</text>
+<rect x="330" y="545" width="22" height="14" fill="#000"/><text x="358" y="557" font-size="13">Pixel telemetry live / sky view</text>
+<rect x="600" y="545" width="22" height="14" fill="#7BA7F0"/><text x="628" y="557" font-size="13">ping spike</text>
+<rect x="730" y="545" width="4" height="14" fill="#000"/><text x="740" y="557" font-size="13">STARLINK_DROP (awaiting_live_dish)</text>
+</svg>

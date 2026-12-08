@@ -58,6 +58,9 @@
 //   GET /capture   real drive-capture JSONL (/tmp/starpulse_drive_capture.jsonl),
 //                  one line per 4 Hz tick, written only while /dev/starlink or
 //                  /dev/vehicle reports live data (404 until the first live tick)
+//                  optional ?from_ms=&to_ms= keeps only lines in that time window, and
+//                  an optional "Range: bytes=-N" keeps only the END of the answer
+//                  (whole lines), for the Android Drive Report's session window
 //
 // Usage:
 //   outage_monitor [--http-port 9202] [--log <path>] [--period-ms 250]
@@ -108,6 +111,7 @@
 #include "ipc_protocol.hpp"
 #include "mini_json.hpp"
 #include "qnx_timing.hpp"
+#include "capture_select.hpp"
 #include "rt_sched.hpp"
 
 namespace {
@@ -1059,7 +1063,9 @@ void respond(int fd, int code, const char* reason, const std::string& body, bool
 
 // Stream the committed part of the drive capture file (never loaded whole
 // into memory: it can be tens of MB after a long drive).
-void respond_capture(int fd, bool head) {
+// sel: optional drive-session window (?from_ms=&to_ms=) and/or suffix range
+// ("Range: bytes=-N"). With neither, the whole committed file is streamed as before.
+void respond_capture(int fd, bool head, const starpulse::capture_select::Options& sel = starpulse::capture_select::Options()) {
     int rfd = -1;
     std::uint64_t size = 0;
     pthread_mutex_lock(&g_capture_mutex);  // capture_write() rotates under this lock
@@ -1078,6 +1084,44 @@ void respond_capture(int fd, bool head) {
         respond(fd, 404, "Not Found",
                 "{\"error\":\"no_capture_yet\",\"detail\":\"no live /dev/starlink or /dev/vehicle tick recorded\"}",
                 head);
+        return;
+    }
+    if (sel.selective()) {
+        // Read the committed bytes, keep the lines in the window, and if a suffix
+        // range is given keep only the END of those lines (whole lines only).
+        starpulse::capture_select::Selector selector(sel);
+        char buf[65536];
+        std::uint64_t left = size;
+        while (left > 0) {
+            const std::size_t want = left < sizeof(buf) ? static_cast<std::size_t>(left) : sizeof(buf);
+            const ssize_t n = read(rfd, buf, want);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            selector.feed(buf, static_cast<std::size_t>(n));
+            left -= static_cast<std::uint64_t>(n);
+        }
+        close(rfd);
+        selector.finish();
+        const std::string body = selector.body();
+        const bool partial = sel.has_tail && selector.dropped_bytes() > 0;
+        std::string h = partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n";
+        h += "Content-Type: application/x-ndjson\r\n";
+        h += "Access-Control-Allow-Origin: *\r\n";
+        h += "Cache-Control: no-store\r\n";
+        h += "Connection: close\r\n";
+        h += "Accept-Ranges: bytes\r\n";
+        // Tells the client this server understood from_ms/to_ms/Range (an older
+        // outage_monitor ignores them and answers 200 with the whole file).
+        h += "X-StarPulse-Capture-Select: 1\r\n";
+        if (partial) {
+            const std::uint64_t total = selector.selected_bytes();
+            const std::uint64_t start = selector.dropped_bytes();
+            h += "Content-Range: bytes " + std::to_string(start) + "-" + std::to_string(total - 1) + "/" +
+                 std::to_string(total) + "\r\n";
+        }
+        h += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+        send_all(fd, h);
+        if (!head) send_all(fd, body);
         return;
     }
     std::string h = "HTTP/1.1 200 OK\r\n";
@@ -1203,7 +1247,11 @@ void* http_conn_main(void* arg) {
     const std::string method = line.substr(0, sp1);
     std::string path = line.substr(sp1 + 1, sp2 - sp1 - 1);
     const std::size_t q = path.find('?');
-    if (q != std::string::npos) path.resize(q);
+    std::string query;
+    if (q != std::string::npos) {
+        query = path.substr(q + 1);
+        path.resize(q);
+    }
     while (path.size() > 1 && path.back() == '/') path.pop_back();
 
     const bool head = method == "HEAD";
@@ -1226,7 +1274,10 @@ void* http_conn_main(void* arg) {
     } else if (path == "/health") {
         respond(fd, 200, "OK", "{\"ok\":true,\"service\":\"starpulse_outage_monitor\"}", head);
     } else if (path == "/capture") {
-        respond_capture(fd, head);
+        starpulse::capture_select::Options sel;
+        starpulse::capture_select::parse_query(query, sel);
+        starpulse::capture_select::parse_suffix_range(header_value(req, "Range"), sel);
+        respond_capture(fd, head, sel);
     } else if (path == "/" || path == "/index.html" || path.empty()) {
         respond_ct(fd, 200, "OK", "text/html; charset=utf-8", std::string(starpulse::kDashboardHtml),
                    head);

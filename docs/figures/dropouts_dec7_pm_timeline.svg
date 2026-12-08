@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="430" viewBox="0 0 1000 430" role="img" aria-label="Dec 7 afternoon timeline of dish recording and Pixel telemetry">
+<rect width="100%" height="100%" fill="#FFFFFF"/>
+<text x="78" y="26" font-family="Arial" font-size="16" font-weight="700" fill="#000000">Dec 7, 2026 afternoon: QNX capture timeline (EST)</text>
+<text x="78" y="46" font-family="Arial" font-size="12" fill="#000000">No map and no coordinates. QNX ran in a VirtualBox VM on the laptop. Pixel 10 GPS and speed only while that stream reached QNX.</text>
+<rect x="78.0" y="78" width="634.0" height="24" fill="#1A73E8"/>
+<rect x="712.0" y="78" width="17.6" height="24" fill="#FFFFFF" stroke="#000000" stroke-dasharray="4 3"/>
+<rect x="732.7" y="78" width="224.9" height="24" fill="#1A73E8"/>
+<text x="8" y="95" font-family="Arial" font-size="13" fill="#000000">Dish</text>
+<rect x="111.6" y="140" width="32.3" height="18" fill="#000000"/>
+<rect x="170.4" y="140" width="14.9" height="18" fill="#000000"/>
+<rect x="296.5" y="140" width="25.4" height="18" fill="#000000"/>
+<rect x="337.9" y="140" width="23.5" height="18" fill="#000000"/>
+<rect x="518.0" y="140" width="150.4" height="18" fill="#000000"/>
+<line x1="729.6" y1="134" x2="729.6" y2="164" stroke="#000000" stroke-width="2.5"/>
+<text x="8" y="154" font-family="Arial" font-size="13" fill="#000000">Pixel</text>
+<line x1="78" y1="200" x2="964" y2="200" stroke="#000000" stroke-width="1.4"/>
+<line x1="105.5" y1="200" x2="105.5" y2="206" stroke="#000000"/>
+<text x="105.5" y="222" font-family="Arial" font-size="12" text-anchor="middle" fill="#000000">3:15</text>
+<line x1="214.6" y1="200" x2="214.6" y2="206" stroke="#000000"/>
+<text x="214.6" y="222" font-family="Arial" font-size="12" text-anchor="middle" fill="#000000">3:20</text>
+<line x1="323.8" y1="200" x2="323.8" y2="206" stroke="#000000"/>
+<text x="323.8" y="222" font-family="Arial" font-size="12" text-anchor="middle" fill="#000000">3:25</text>
+<line x1="432.9" y1="200" x2="432.9" y2="206" stroke="#000000"/>
+<text x="432.9" y="222" font-family="Arial" font-size="12" text-anchor="middle" fill="#000000">3:30</text>
+<line x1="542.0" y1="200" x2="542.0" y2="206" stroke="#000000"/>
+<text x="542.0" y="222" font-family="Arial" font-size="12" text-anchor="middle" fill="#000000">3:35</text>
+<line x1="651.2" y1="200" x2="651.2" y2="206" stroke="#000000"/>
+<text x="651.2" y="222" font-family="Arial" font-size="12" text-anchor="middle" fill="#000000">3:40</text>
+<line x1="760.3" y1="200" x2="760.3" y2="206" stroke="#000000"/>
+<text x="760.3" y="222" font-family="Arial" font-size="12" text-anchor="middle" fill="#000000">3:45</text>
+<line x1="869.4" y1="200" x2="869.4" y2="206" stroke="#000000"/>
+<text x="869.4" y="222" font-family="Arial" font-size="12" text-anchor="middle" fill="#000000">3:50</text>
+<line x1="666.6" y1="70" x2="666.6" y2="200" stroke="#000000" stroke-width="0.8" stroke-dasharray="2 3"/>
+<line x1="712.0" y1="70" x2="712.0" y2="200" stroke="#000000" stroke-width="0.8" stroke-dasharray="2 3"/>
+<line x1="729.6" y1="70" x2="729.6" y2="200" stroke="#000000" stroke-width="0.8" stroke-dasharray="2 3"/>
+<line x1="732.7" y1="70" x2="732.7" y2="200" stroke="#000000" stroke-width="0.8" stroke-dasharray="2 3"/>
+<line x1="957.6" y1="70" x2="957.6" y2="200" stroke="#000000" stroke-width="0.8" stroke-dasharray="2 3"/>
+<text x="78" y="250" font-family="Arial" font-size="13" fill="#000000">1  Last new Pixel packet 3:40:42 PM. Speed about 20.5 mph.</text>
+<text x="78" y="276" font-family="Arial" font-size="13" fill="#000000">2  3:42:47 PM: monitor stops ticking for 48.3 s. Dish snapshot is unchanged (still live).</text>
+<text x="78" y="302" font-family="Arial" font-size="13" fill="#000000">3  3:43:35 PM: one tick. Short Pixel burst (about 22 packets), seq reset to 34, coarse network fix.</text>
+<text x="78" y="328" font-family="Arial" font-size="13" fill="#000000">4  3:43:44 PM: new outage_monitor (tick resets to 1). Pixel stays absent (awaiting).</text>
+<text x="78" y="354" font-family="Arial" font-size="13" fill="#000000">5  3:54:02 PM: black box STARLINK_DROP, dish document awaiting_live_dish.</text>
+<rect x="78" y="390" width="14" height="12" fill="#1A73E8"/>
+<text x="98" y="400" font-family="Arial" font-size="12" fill="#000000">dish live in capture</text>
+<rect x="250" y="390" width="14" height="12" fill="#FFFFFF" stroke="#000000" stroke-dasharray="3 2"/>
+<text x="270" y="400" font-family="Arial" font-size="12" fill="#000000">48.3 s logging stall</text>
+<rect x="420" y="390" width="14" height="12" fill="#000000"/>
+<text x="440" y="400" font-family="Arial" font-size="12" fill="#000000">Pixel telemetry live at QNX</text>
+<line x1="640" y1="388" x2="640" y2="404" stroke="#000000" stroke-width="2.5"/>
+<text x="650" y="400" font-family="Arial" font-size="12" fill="#000000">Pixel burst (seq reset to 34)</text>
+</svg>
