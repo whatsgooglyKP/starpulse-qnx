@@ -820,6 +820,225 @@ try {
     Pop-Location
 }
 
+# ---- Drive Reports restore: merge older Drive Reports from the laptop backups back onto the VM.
+# Sources, oldest first: every %USERPROFILE%\starpulse-logs\<yyyyMMdd_HHmmss>\starpulse_drive_reports.jsonl
+# (folder names sort by time), then the VM's current /tmp/starpulse_drive_reports.jsonl last.
+# Dedupe is the same as outage_monitor's reports_load: key = "id"; a later line with the same id replaces
+# the earlier one and moves to the end; at most 50 kept. Reports that are on the VM now are never dropped.
+$ReportsTmpPath = $ReportsPath + ".restore.tmp"
+$MaxDriveReports = 50
+
+function Get-ReportIdFromLine([string]$line) {
+    # Returns the report id if the line passes outage_monitor's validate_report rules, otherwise $null.
+    if ([string]::IsNullOrWhiteSpace($line)) { return $null }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($line) -gt 65536) { return $null }
+    if ($line.Contains("`r")) { return $null }
+    try { $o = ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { return $null }
+    if ($null -eq $o -or -not ($o -is [System.Management.Automation.PSCustomObject])) { return $null }
+    $names = @($o.PSObject.Properties | ForEach-Object { $_.Name })
+    $id = $o.id
+    if (-not ($id -is [string]) -or $id.Length -eq 0 -or $id.Length -gt 64) { return $null }
+    foreach ($ch in $id.ToCharArray()) {
+        if ([int]$ch -lt 0x20 -or $ch -eq '"' -or $ch -eq '\') { return $null }
+    }
+    if ($names -notcontains "start_ms" -or $names -notcontains "stop_ms") { return $null }
+    $numTypes = @([int], [long], [double], [decimal], [int64], [single])
+    $s = $o.start_ms; $e = $o.stop_ms
+    if ($null -eq $s -or $null -eq $e) { return $null }
+    if ($numTypes -notcontains $s.GetType() -or $numTypes -notcontains $e.GetType()) { return $null }
+    if ([double]$s -lt 1e12 -or [double]$e -lt [double]$s) { return $null }
+    foreach ($k in @("distance_mi", "connected_pct", "drop_count", "ping_p50_ms", "ping_p95_ms")) {
+        if ($names -contains $k -and $null -ne $o.$k -and $numTypes -notcontains $o.$k.GetType()) { return $null }
+    }
+    if ($names -contains "connected_pct" -and $null -ne $o.connected_pct) {
+        if ([double]$o.connected_pct -lt 0 -or [double]$o.connected_pct -gt 100) { return $null }
+    }
+    if (-not (Test-ReportGeoList $o "route" 400)) { return $null }
+    if (-not (Test-ReportStringList $o "findings" 12 400)) { return $null }
+    if (-not (Test-ReportStringList $o "next_drive" 12 600)) { return $null }
+    if ($names -contains "worst" -and $null -ne $o.worst) {
+        if (-not ($o.worst -is [System.Management.Automation.PSCustomObject])) { return $null }
+        if (-not (Test-ReportGeoList $o.worst "points" 80)) { return $null }
+    }
+    if ($names -contains "drops" -and $null -ne $o.drops) {
+        $d = $o.drops
+        if ($d -is [System.Management.Automation.PSCustomObject] -or $d -is [string] -or $d -is [ValueType]) { return $null }
+        if (@($d).Count -gt 60) { return $null }
+    }
+    if ($names -contains "where_next" -and $null -ne $o.where_next) {
+        $w = $o.where_next
+        if ($w -is [System.Management.Automation.PSCustomObject] -or $w -is [string] -or $w -is [ValueType]) { return $null }
+        if (@($w).Count -gt 4) { return $null }
+    }
+    return $id
+}
+
+function Test-ReportGeoList($obj, [string]$name, [int]$max) {
+    $names = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($names -notcontains $name -or $null -eq $obj.$name) { return $true }
+    $v = $obj.$name
+    if ($v -is [string] -or $v -is [ValueType] -or $v -is [System.Management.Automation.PSCustomObject]) { return $false }
+    $items = @($v)
+    if ($items.Count -gt $max) { return $false }
+    $numTypes = @([int], [long], [double], [decimal], [int64], [single])
+    foreach ($p in $items) {
+        if (-not ($p -is [System.Array]) -or $p.Count -ne 2) { return $false }
+        if ($numTypes -notcontains $p[0].GetType() -or $numTypes -notcontains $p[1].GetType()) { return $false }
+        if ([double]$p[0] -lt -90 -or [double]$p[0] -gt 90 -or [double]$p[1] -lt -180 -or [double]$p[1] -gt 180) { return $false }
+    }
+    return $true
+}
+
+function Test-ReportStringList($obj, [string]$name, [int]$max, [int]$maxLen) {
+    $names = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($names -notcontains $name -or $null -eq $obj.$name) { return $true }
+    $v = $obj.$name
+    if ($v -is [System.Management.Automation.PSCustomObject] -or $v -is [ValueType]) { return $false }
+    $items = @($v)
+    if ($items.Count -gt $max) { return $false }
+    foreach ($s in $items) {
+        if (-not ($s -is [string])) { return $false }
+        if ([System.Text.Encoding]::UTF8.GetByteCount($s) -gt $maxLen) { return $false }
+    }
+    return $true
+}
+
+function Get-ValidReportLines([string]$path) {
+    # Valid report lines of one JSON-lines file, in file order, as @{ Id; Line } objects.
+    $out = @()
+    if (-not (Test-Path -LiteralPath $path)) { return $out }
+    try { $bytes = [System.IO.File]::ReadAllBytes($path) } catch { return $out }
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+    foreach ($line in ($text -split "`n")) {
+        $l = $line.TrimEnd("`r")
+        $id = Get-ReportIdFromLine $l
+        if ($null -ne $id) { $out += [pscustomobject]@{ Id = $id; Line = $l } }
+    }
+    return $out
+}
+
+function Merge-ReportLines([object[]]$sources) {
+    # $sources: list of line lists, oldest source first. Later lines win on equal id and move to the end.
+    $order = New-Object System.Collections.ArrayList
+    foreach ($src in $sources) {
+        foreach ($item in @($src)) {
+            if ($null -eq $item) { continue }
+            for ($i = $order.Count - 1; $i -ge 0; $i--) {
+                if ($order[$i].Id -ceq $item.Id) { $order.RemoveAt($i) }
+            }
+            [void]$order.Add($item)
+        }
+    }
+    return $order
+}
+
+function Get-LocalReportsBackups {
+    $root = Join-Path $env:USERPROFILE "starpulse-logs"
+    $files = @()
+    if (-not (Test-Path $root)) { return $files }
+    foreach ($d in @(Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        $f = Join-Path $d.FullName $ReportsName
+        if ((Test-Path -LiteralPath $f) -and ((Get-Item -LiteralPath $f).Length -gt 0)) { $files += $f }
+    }
+    return $files
+}
+
+function Restore-QnxDriveReports {
+    # Puts Drive Reports that are only in the laptop backups back onto the VM (step 5).
+    # Prints one line only when something was restored. Never fails the launcher.
+    $backups = @(Get-LocalReportsBackups)
+    if ($backups.Count -eq 0) { return @{ Restored = 0; Changed = $false } }
+
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("starpulse-reports-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    try {
+        # VM's current file (may not exist).
+        $vmCopy = Join-Path $tmpDir "vm_$ReportsName"
+        $exists = Invoke-Qnx ('if [ -f ' + $ReportsPath + ' ]; then echo SPVM yes; else echo SPVM no; fi')
+        if ($exists.TimedOut -or $exists.Code -ne 0) {
+            Warn "Could not check the Drive Reports file on the VM; skipping the Drive Reports restore."
+            return @{ Restored = 0; Changed = $false }
+        }
+        $vmHas = $exists.Out -match '(?m)^\s*SPVM yes\s*$'
+        if ($vmHas) {
+            $dl = Invoke-QnxScp @("root@${QnxIp}:$ReportsPath") $vmCopy
+            if ($dl.TimedOut -or $dl.Code -ne 0 -or -not (Test-Path -LiteralPath $vmCopy)) {
+                Warn "Could not copy the Drive Reports file from the VM; skipping the Drive Reports restore."
+                return @{ Restored = 0; Changed = $false }
+            }
+        }
+
+        $vmOnly = New-Object System.Collections.ArrayList
+        [void]$vmOnly.Add(@(Get-ValidReportLines $vmCopy))
+        $vmLines = [System.Collections.ArrayList]@(Merge-ReportLines $vmOnly | Where-Object { $null -ne $_ })
+        while ($vmLines.Count -gt $MaxDriveReports) { $vmLines.RemoveAt(0) }
+        $vmIds = @{}
+        foreach ($x in $vmLines) { $vmIds[$x.Id] = $true }
+
+        $sources = New-Object System.Collections.ArrayList
+        foreach ($b in $backups) { [void]$sources.Add(@(Get-ValidReportLines $b)) }
+        [void]$sources.Add(@($vmLines))
+        $merged = [System.Collections.ArrayList]@(Merge-ReportLines $sources | Where-Object { $null -ne $_ })
+
+        # Cap at 50: drop the oldest reports that are not on the VM now.
+        $i = 0
+        while ($merged.Count -gt $MaxDriveReports -and $i -lt $merged.Count) {
+            if ($vmIds.ContainsKey($merged[$i].Id)) { $i++ } else { $merged.RemoveAt($i) }
+        }
+        while ($merged.Count -gt $MaxDriveReports) { $merged.RemoveAt(0) }
+
+        $restored = @($merged | Where-Object { -not $vmIds.ContainsKey($_.Id) }).Count
+        if ($restored -eq 0) { return @{ Restored = 0; Changed = $false } }
+
+        $text = (@($merged | ForEach-Object { $_.Line }) -join "`n") + "`n"
+        $localMerged = Join-Path $tmpDir "merged_$ReportsName"
+        [System.IO.File]::WriteAllText($localMerged, $text, (New-Object System.Text.UTF8Encoding($false)))
+
+        $up = Invoke-QnxScp @($localMerged) "root@${QnxIp}:$ReportsTmpPath"
+        if ($up.TimedOut -or $up.Code -ne 0) {
+            Invoke-Qnx "rm -f $ReportsTmpPath" | Out-Null
+            Warn "Copying the restored Drive Reports to the VM failed; the VM's Drive Reports are unchanged."
+            return @{ Restored = 0; Changed = $false }
+        }
+        # Atomic swap, only if the VM's file is still the one we read (a report posted meanwhile is kept).
+        $guard = 'a=$(wc -c < ' + $ReportsTmpPath + ' 2>/dev/null | tr -d '' ''); '
+        if ($vmHas) {
+            $vmSize = (Get-Item -LiteralPath $vmCopy).Length
+            $guard += 'b=$(wc -c < ' + $ReportsPath + ' 2>/dev/null | tr -d '' '' || echo 0); '
+            $guard += 'if [ "$b" = "' + $vmSize + '" ]; then mv -f ' + $ReportsTmpPath + ' ' + $ReportsPath + ' && echo SPMERGE ok; else rm -f ' + $ReportsTmpPath + '; echo SPMERGE changed; fi'
+        } else {
+            $guard += 'if [ -f ' + $ReportsPath + ' ]; then rm -f ' + $ReportsTmpPath + '; echo SPMERGE changed; else mv -f ' + $ReportsTmpPath + ' ' + $ReportsPath + ' && echo SPMERGE ok; fi'
+        }
+        $mv = Invoke-Qnx $guard
+        if ($mv.Out -notmatch '(?m)^\s*SPMERGE ok\s*$') {
+            if ($mv.Out -match 'SPMERGE changed') { Warn "A Drive Report was saved on the VM during the restore; skipping it this time (it runs again next start)." }
+            else { Warn "Could not put the restored Drive Reports in place on the VM; the VM's Drive Reports are unchanged." }
+            return @{ Restored = 0; Changed = $false }
+        }
+        # Keep a laptop copy of the merged file too, so the reports backup sees it as unchanged next time.
+        try {
+            $keepDir = Join-Path (Join-Path $env:USERPROFILE "starpulse-logs") (Get-Date -Format "yyyyMMdd_HHmmss")
+            New-Item -ItemType Directory -Path $keepDir -Force | Out-Null
+            Copy-Item -LiteralPath $localMerged -Destination (Join-Path $keepDir $ReportsName) -Force
+        } catch { }
+        $word = if ($restored -eq 1) { "report" } else { "reports" }
+        Info "Restored $restored older drive $word to the dashboard."
+        return @{ Restored = $restored; Changed = $true }
+    } finally {
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# outage_monitor reads the Drive Reports file only when it starts, so after a restore it is restarted
+# if the tunnel window is running (the tunnel window keeps the QNX services up). If the tunnel window is
+# not running, step 6 opens it and starts outage_monitor, which then loads the restored reports.
+$reportsRestore = Restore-QnxDriveReports
+if ($reportsRestore.Changed -and @(Get-TunnelLoop).Count -gt 0) {
+    $rr = Invoke-Qnx 'slay outage_monitor >/dev/null 2>&1; sleep 1; cd /tmp/starpulse && nohup ./outage_monitor </dev/null >/dev/null 2>&1 & sleep 1; pidin ar 2>/dev/null | grep -c "[o]utage_monitor"'
+    if ($rr.Out -match '(?m)^\s*[1-9][0-9]*\s*$') { Info "Restarted outage_monitor on the VM so the dashboard loads the restored Drive Reports." }
+    else { Info "Could not confirm outage_monitor restarted; the tunnel window starts it again if it stopped." }
+}
+
 # ---------------------------------------------------------------- 6. tunnel + QNX services
 $tunnelRunning = @(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like "*9200:${DishIp}:9200*" })
