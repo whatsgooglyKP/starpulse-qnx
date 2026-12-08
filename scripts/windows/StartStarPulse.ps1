@@ -283,15 +283,109 @@ function Get-TunnelLoop {
     } catch { return @() }
 }
 
+# ---- Drive Reports file: skip the backup when the newest laptop copy already has the same content.
+$ReportsName = "starpulse_drive_reports.jsonl"
+$ReportsPath = "/tmp/$ReportsName"
+# Prints "SPHASH <md5|cksum> <bytes> <hash>". md5sum and cksum are both toybox commands on QNX 8.0;
+# whichever is present is used. Prints nothing if neither works (the caller then backs the file up).
+$QnxReportsHash = 'f=' + $ReportsPath + '; if [ -f "$f" ]; then s=$(wc -c < "$f" | tr -d '' ''); ' +
+    'if h=$(md5sum "$f" 2>/dev/null); then set -- $h; echo "SPHASH md5 $s $1"; ' +
+    'elif h=$(cksum "$f" 2>/dev/null); then set -- $h; echo "SPHASH cksum $s $1"; fi; fi'
+$script:ReportsSkipNoted = $false
+
+$PosixCksumSource = @"
+public static class StarPulseCksum {
+    static uint[] table;
+    static uint[] Table() {
+        if (table != null) return table;
+        uint[] t = new uint[256];
+        for (uint i = 0; i < 256; i++) {
+            uint c = i << 24;
+            for (int k = 0; k < 8; k++) c = ((c & 0x80000000u) != 0) ? ((c << 1) ^ 0x04C11DB7u) : (c << 1);
+            t[i] = c;
+        }
+        table = t;
+        return t;
+    }
+    // POSIX cksum (CRC-32, polynomial 0x04C11DB7, length appended, inverted), as printed by cksum.
+    public static uint File(string path) {
+        uint[] t = Table();
+        uint crc = 0;
+        ulong len = 0;
+        byte[] buf = new byte[65536];
+        using (System.IO.FileStream fs = System.IO.File.OpenRead(path)) {
+            int n;
+            while ((n = fs.Read(buf, 0, buf.Length)) > 0) {
+                len += (ulong)n;
+                for (int j = 0; j < n; j++) crc = (crc << 8) ^ t[((crc >> 24) ^ buf[j]) & 0xFF];
+            }
+        }
+        while (len != 0) { crc = (crc << 8) ^ t[((crc >> 24) ^ (uint)(len & 0xFF)) & 0xFF]; len >>= 8; }
+        return ~crc;
+    }
+}
+"@
+
+function Get-LocalFileHash([string]$Path, [string]$Algo) {
+    try {
+        if ($Algo -eq "md5") { return (Get-FileHash -Path $Path -Algorithm MD5).Hash.ToLowerInvariant() }
+        if ($Algo -eq "cksum") {
+            if (-not ("StarPulseCksum" -as [type])) { Add-Type -TypeDefinition $PosixCksumSource -Language CSharp }
+            return [string][StarPulseCksum]::File($Path)
+        }
+    } catch { }
+    return $null
+}
+
+function Get-NewestLocalReportsCopy {
+    $root = Join-Path $env:USERPROFILE "starpulse-logs"
+    if (-not (Test-Path $root)) { return $null }
+    # Backup folders are named yyyyMMdd_HHmmss, so the highest name is the newest.
+    foreach ($d in @(Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+        $f = Join-Path $d.FullName $ReportsName
+        if (Test-Path $f) { return (Get-Item $f) }
+    }
+    return $null
+}
+
+function Test-ReportsAlreadyBackedUp([int64]$RemoteSize) {
+    # True only when the newest laptop copy has the same size and the same hash as the VM's file.
+    # Any failure or timeout returns false, so the file is backed up (safe default).
+    $copy = Get-NewestLocalReportsCopy
+    if (-not $copy -or $copy.Length -ne $RemoteSize) { return $false }
+    $r = Invoke-Qnx $QnxReportsHash
+    if ($r.TimedOut -or $r.Code -ne 0) { return $false }
+    foreach ($line in ($r.Out -split "`r?`n")) {
+        if ($line -match '^\s*SPHASH\s+(md5|cksum)\s+(\d+)\s+([0-9A-Fa-f]+)\s*$') {
+            $algo = $Matches[1]; $size = [int64]$Matches[2]; $hash = $Matches[3].ToLowerInvariant()
+            if ($size -ne $RemoteSize -or $size -ne $copy.Length) { return $false }
+            $localHash = Get-LocalFileHash $copy.FullName $algo
+            return ($localHash -and $localHash -eq $hash)
+        }
+    }
+    return $false
+}
+
 function Get-QnxDriveLogsWithData {
     # Lists the drive logs on the VM and returns only those with data (size > 0).
+    # The Drive Reports file is left out when the newest laptop backup already has the same content.
     # Returns @{ Ok = $false } if the VM did not answer in time.
     $r = Invoke-Qnx $QnxListLogs
     if ($r.TimedOut) {
         Warn "Checking the drive logs on the VM timed out after $SshTimeoutSec s; skipping the log backup."
         return @{ Ok = $false; Logs = @() }
     }
-    $logs = @(Get-TaggedSizes $r.Out "SPLOG" | Where-Object { $_.Size -gt 0 })
+    $logs = @()
+    foreach ($l in @(Get-TaggedSizes $r.Out "SPLOG" | Where-Object { $_.Size -gt 0 })) {
+        if ((Get-Leaf $l.Path) -eq $ReportsName -and (Test-ReportsAlreadyBackedUp $l.Size)) {
+            if (-not $script:ReportsSkipNoted) {
+                Info "$ReportsName is unchanged since the last backup; not copying it again."
+                $script:ReportsSkipNoted = $true
+            }
+            continue
+        }
+        $logs += $l
+    }
     return @{ Ok = $true; Logs = $logs }
 }
 
@@ -369,6 +463,147 @@ function Clear-QnxStaleTmp {
     if ($names.Count -gt 0) { Info "Removed stale copies in /tmp (not /tmp/starpulse): $($names -join ', ')" }
 }
 
+# ---------------------------------------------------------------- progress + VM start helpers (step 4)
+function Format-Elapsed([double]$sec) {
+    $s = [int][math]::Floor($sec)
+    return ("{0}:{1:00}" -f [int][math]::Floor($s / 60), ($s % 60))
+}
+
+function Done([string]$msg) { Write-Host "[StarPulse] $msg" -ForegroundColor Green }
+function NextStep([string]$msg) { Write-Host "[StarPulse] $msg" -ForegroundColor Yellow }
+
+$VmStatusFile = Join-Path $env:TEMP "starpulse_vm_status.txt"
+$script:VmWindowProc = $null
+$script:VmStartMode = "none"   # mkqnximage | vboxmanage | existing
+
+function Get-QnxVmPattern {
+    $leaf = Split-Path $VmDir -Leaf
+    if ($leaf) { return ("qnx|" + [regex]::Escape($leaf)) }
+    return "qnx"
+}
+
+function Get-QnxVmProcesses {
+    # VirtualBox (headless or GUI) or QEMU processes that belong to the QNX VM.
+    $pat = Get-QnxVmPattern
+    try {
+        return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+                ($_.Name -like "VBoxHeadless*" -or $_.Name -like "VirtualBoxVM*" -or $_.Name -like "qemu-system*") -and
+                $_.CommandLine -and ($_.CommandLine -match $pat)
+            })
+    } catch { return @() }
+}
+
+function Get-RunningQnxVboxVms {
+    if (-not $vbox) { return @() }
+    $pat = Get-QnxVmPattern
+    $list = @()
+    $r = Invoke-NativeTimed $vbox @("list", "runningvms") 20
+    foreach ($line in ($r.Out -split "`r?`n")) {
+        if ($line -match '^"(.+)" \{([0-9a-fA-F-]+)\}\s*$') {
+            if (($vm -and $Matches[2] -eq $vm.Uuid) -or $Matches[1] -match $pat) { $list += @{ Name = $Matches[1]; Uuid = $Matches[2] } }
+        }
+    }
+    return $list
+}
+
+function Test-QnxVmRunning {
+    return ((@(Get-QnxVmProcesses).Count -gt 0) -or (@(Get-RunningQnxVboxVms).Count -gt 0))
+}
+
+function Get-VmWindowExitCode {
+    # mkqnximage --run's exit code, written by StarPulseVm.cmd when it returns; $null while it runs.
+    if (-not (Test-Path $VmStatusFile)) { return $null }
+    $t = (Get-Content $VmStatusFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($t -match '^\s*exit\s+(-?\d+)') { return [int]$Matches[1] }
+    return $null
+}
+
+function Start-QnxVmWindow {
+    Remove-Item $VmStatusFile -Force -ErrorAction SilentlyContinue
+    $wrapper = Join-Path $PSScriptRoot "StarPulseVm.cmd"
+    # The paths go to the wrapper through environment variables, so no cmd quoting is involved.
+    $env:SP_VM_ENV = $envBat
+    $env:SP_VM_DIR = $VmDir
+    $env:SP_VM_STATUS = $VmStatusFile
+    # /k keeps the window open so mkqnximage's messages stay readable.
+    $script:VmWindowProc = Start-Process cmd.exe -WorkingDirectory $VmDir -ArgumentList "/k title StarPulse QNX VM & `"$wrapper`"" -PassThru
+    $script:VmStartMode = "mkqnximage"
+}
+
+function Start-QnxVm {
+    if ($vm -and $vbox) {
+        $type = "headless"
+        if ($VmWindow) { $type = "gui" }
+        $r = Invoke-NativeTimed $vbox @("startvm", $vm.Uuid, "--type", $type) 60
+        if ($r.Code -eq 0) { $script:VmStartMode = "vboxmanage"; return }
+        if ($r.Out -match "already locked|is already running|already being") {
+            Info "VirtualBox says the VM is already running or locked by another session; waiting for it."
+            $script:VmStartMode = "existing"
+            return
+        }
+        Warn "VBoxManage could not start it; falling back to mkqnximage --run in a new window."
+    }
+    Start-QnxVmWindow
+}
+
+function Stop-QnxVm {
+    # Clears a VM that did not boot: the old mkqnximage window, a half-started VirtualBox session,
+    # and leftover VirtualBox/QEMU processes that belong to the QNX VM.
+    if ($script:VmWindowProc) {
+        try {
+            if (-not $script:VmWindowProc.HasExited) { & taskkill.exe /PID $script:VmWindowProc.Id /T /F 2>&1 | Out-Null }
+        } catch { }
+        $script:VmWindowProc = $null
+    }
+    foreach ($v in @(Get-RunningQnxVboxVms)) {
+        Info "Powering off VirtualBox VM '$($v.Name)' ..."
+        Invoke-NativeTimed $vbox @("controlvm", $v.Uuid, "poweroff") 30 | Out-Null
+    }
+    foreach ($p in @(Get-QnxVmProcesses)) {
+        Info "Stopping leftover VM process $($p.Name) (pid $($p.ProcessId)) ..."
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    Start-Sleep -Seconds 3
+}
+
+function Wait-QnxVmSsh {
+    # Waits for ssh on the VM. If the VM clearly did not start (mkqnximage ended with an error, its window
+    # was closed, no VM process after 2 min, or no ssh after 4 min), it restarts the VM once and waits again.
+    $maxAttempts = 2
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $t0 = Get-Date
+        $nextStatus = 15
+        $reason = $null
+        Info "Waiting for the QNX VM to answer ssh on ${QnxIp}:22 (usually 1-3 min) ..."
+        while ($true) {
+            if (Test-Tcp $QnxIp 22 1500) { return $true }
+            $el = ((Get-Date) - $t0).TotalSeconds
+            $code = $null
+            if ($script:VmStartMode -eq "mkqnximage") { $code = Get-VmWindowExitCode }
+            if ($null -ne $code -and $code -ne 0) { $reason = "mkqnximage --run ended with code $code"; break }
+            if ($script:VmWindowProc -and $script:VmWindowProc.HasExited -and $el -ge 20 -and -not (Test-QnxVmRunning)) {
+                $reason = "the VM window closed and no VM is running"; break
+            }
+            if ($el -ge 120 -and -not (Test-QnxVmRunning)) { $reason = "no VM process after 2 min"; break }
+            if ($el -ge 240) { $reason = "no ssh answer after 4 min"; break }
+            if ($el -ge $nextStatus) {
+                Info ("VM booting... {0} (usually 1-3 min)" -f (Format-Elapsed $el))
+                $nextStatus += 15
+            }
+            Start-Sleep -Seconds 2
+        }
+        if ($attempt -lt $maxAttempts) {
+            Warn "The QNX VM did not start ($reason). Restarting it once ..."
+            Stop-QnxVm
+            Start-QnxVm
+        } else {
+            Warn "The QNX VM still did not start after a restart ($reason)."
+            return $false
+        }
+    }
+    return $false
+}
+
 if (-not $RepoDir) {
     $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 }
@@ -399,9 +634,16 @@ if (-not $dishOk) {
     Warn "The laptop cannot reach the dish."
     Info "Join the Starlink Wi-Fi on this laptop (the dish only answers once the laptop is on it),"
     Info "and check the Starlink app says Online. Waiting up to 90 s; the launcher continues either way."
+    $t0 = Get-Date
+    $nextStatus = 15
     for ($t = 0; $t -lt 30 -and -not $dishOk; $t++) {
         Start-Sleep -Seconds 3
         $dishOk = Test-Tcp $DishIp $DishPort 2000
+        $el = ((Get-Date) - $t0).TotalSeconds
+        if (-not $dishOk -and $el -ge $nextStatus) {
+            Info ("Waiting for the dish... {0} of 1:30 (join the Starlink Wi-Fi)" -f (Format-Elapsed $el))
+            $nextStatus += 15
+        }
     }
 }
 if ($dishOk) { Say "    Dish answers on ${DishIp}:${DishPort}." }
@@ -466,34 +708,27 @@ $sshUp = Test-Tcp $QnxIp 22 1500
 $freshBoot = $false
 if ($sshUp) {
     Say "4/8 QNX VM already answering on ${QnxIp}."
+} elseif (Test-QnxVmRunning) {
+    # Already running (for example from an earlier double-click): starting it again would fail with a
+    # VirtualBox "already locked" error, so just wait for it.
+    Say "4/8 The QNX VM is already running; waiting for it to answer."
+    $script:VmStartMode = "existing"
 } elseif ($vm) {
-    $running = @(Get-Vms "runningvms" | Where-Object { $_.Uuid -eq $vm.Uuid })
-    if ($running.Count -gt 0) {
-        Say "4/8 VM '$($vm.Name)' is running; waiting for it to answer."
-    } else {
-        $type = "headless"
-        if ($VmWindow) { $type = "gui" }
-        Say "4/8 Starting VM '$($vm.Name)' ($type) ..."
-        & $vbox startvm $vm.Uuid --type $type
-        if ($LASTEXITCODE -ne 0) {
-            Warn "VBoxManage could not start it; falling back to mkqnximage --run in a new window."
-            Start-Process cmd.exe -WorkingDirectory $VmDir -ArgumentList "/k title StarPulse QNX VM & call `"$envBat`" & cd /d `"$VmDir`" & mkqnximage --run"
-        }
-        $freshBoot = $true
-    }
+    $type = "headless"
+    if ($VmWindow) { $type = "gui" }
+    Say "4/8 Starting VM '$($vm.Name)' ($type) ..."
+    Start-QnxVm
+    $freshBoot = $true
 } else {
     Say "4/8 No VirtualBox VM is registered by name or under $VmDir; starting it with mkqnximage --run in a new window (this is normal) ..."
-    Start-Process cmd.exe -WorkingDirectory $VmDir -ArgumentList "/k title StarPulse QNX VM & call `"$envBat`" & cd /d `"$VmDir`" & mkqnximage --run"
+    Start-QnxVmWindow
     $freshBoot = $true
 }
 
 # ---------------------------------------------------------------- 5. ssh + build + deploy
 if (-not $sshUp) {
-    Info "Waiting for ssh on ${QnxIp}:22 (up to 4 min) ..."
-    $deadline = (Get-Date).AddMinutes(4)
-    while (-not (Test-Tcp $QnxIp 22 1500) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-    if (-not (Test-Tcp $QnxIp 22 1500)) {
-        Warn "The VM never answered on ${QnxIp}:22. Check the VirtualBox window / host-only adapter, then rerun."
+    if (-not (Wait-QnxVmSsh)) {
+        NextStep "The QNX VM did not start. Look at the 'StarPulse QNX VM' window for the error, close it, then double-click the launcher again."
         exit 2
     }
     Start-Sleep -Seconds 3
@@ -613,13 +848,20 @@ if (Test-Tcp "127.0.0.1" 9202 800) {
 # ---------------------------------------------------------------- 8. wait for the dish, open the HUD
 Say "8/8 Waiting for /dev/starlink to go LIVE (up to 60 s) ..."
 $live = $false
-$deadline = (Get-Date).AddSeconds(60)
+$t0 = Get-Date
+$deadline = $t0.AddSeconds(60)
+$nextStatus = 15
 while ((Get-Date) -lt $deadline) {
     try {
         $r = Invoke-RestMethod -Uri "http://127.0.0.1:9202/starlink" -TimeoutSec 3
         if ($r.connected -eq $true) { $live = $true; break }
     } catch { }
     Start-Sleep -Seconds 2
+    $el = ((Get-Date) - $t0).TotalSeconds
+    if ($el -ge $nextStatus -and (Get-Date) -lt $deadline) {
+        Info ("Waiting for the dish to go LIVE... {0} of 1:00" -f (Format-Elapsed $el))
+        $nextStatus += 15
+    }
 }
 if ($live) { Say "    Dish is LIVE through QNX." }
 else {
@@ -630,11 +872,19 @@ Start-Process "http://127.0.0.1:9202/"
 
 $wifiIp = Get-WifiIp
 Write-Host ""
-Say "Ready."
+Say "Started."
 if ($wifiIp) { Info "Laptop Starlink Wi-Fi IP: $wifiIp" }
 else { Warn "Could not find the laptop's Starlink Wi-Fi IP (is it on the Starlink Wi-Fi?)." }
 Info "Phone: join the same Starlink Wi-Fi, open StarPulse, leave the host blank (it finds the laptop),"
 Info "or type $wifiIp, then tap Start Live Streaming. Generate Report works even after you go offline."
 Info "When you are done: StopStarPulse.bat  (closes the relay, the tunnel, the QNX services and the VM)."
 Info "To leave the VM running: StopStarPulse.bat -KeepVm"
+Write-Host ""
+if ($live) {
+    Done "READY - start driving"
+} elseif (-not (Test-Tcp $DishIp $DishPort 2000)) {
+    NextStep "Dish not found: join the Starlink Wi-Fi, then double-click the launcher again."
+} else {
+    NextStep "Dish found but not LIVE yet: wait for 'starlink_rm: LIVE dish' in the tunnel window, then start driving."
+}
 exit 0
