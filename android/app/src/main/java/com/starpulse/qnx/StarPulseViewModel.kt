@@ -429,7 +429,12 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { refreshDropsFromDisk(id) }
     }
 
-    fun stopStreaming() {
+    /**
+     * Ends a recording. Private on purpose: while recording, the only way to stop is
+     * [stopAndGenerateReport] (one bottom button), so a drive always ends with its report.
+     * The ViewModel's own teardown ([onCleared]) also uses this.
+     */
+    private fun stopStreaming() {
         if (!_streaming.value) return
         // Stop recording and the engine first so "stream stopped" is never logged as a Starlink outage.
         recordJob?.cancel()
@@ -489,6 +494,17 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
      * Each network step has a short timeout and a wall-clock budget so a slow or
      * unreachable QNX capture, road-name lookup, or map tile cannot hang the button.
      */
+    /**
+     * The single "Stop & Generate Report" action. Stops the recording (the session is
+     * saved on the phone first) and runs [generateReport], including the POST to QNX. A
+     * second tap while it runs is ignored. If the POST fails the drive and its report stay
+     * saved on the phone with the bridge status shown, as before.
+     */
+    fun stopAndGenerateReport() {
+        if (_reportState.value is ReportUiState.Generating) return
+        generateReport()
+    }
+
     fun generateReport() {
         if (_reportState.value is ReportUiState.Generating) return
         if (_streaming.value) stopStreaming()

@@ -209,7 +209,7 @@ class StarPulseViewModelResetTest {
             assertEquals("10.0.0.8", SettingsStore(app).settings.value.qnxHost)
             assertTrue(before.contentEquals(File(dir, "$id.jsonl").readBytes()))
         } finally {
-            vm.stopStreaming()
+            StarPulseViewModel::class.java.getDeclaredMethod("stopStreaming").apply { isAccessible = true }.invoke(vm)
         }
     }
 

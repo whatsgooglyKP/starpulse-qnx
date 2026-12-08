@@ -156,9 +156,11 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         onDispose { view.keepScreenOn = false }
     }
 
+    // Start only. While recording, the only way to end it is the bottom
+    // "Stop & Generate Report" button (no stop-only control anywhere).
     val onToggle: () -> Unit = {
         if (streaming) {
-            vm.stopStreaming()
+            Unit
         } else if (vm.vehicleStreamer.hasLocationPermission()) {
             vm.startStreaming()
         } else {
@@ -177,9 +179,13 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
             .background(HudColors.Background)
             .safeDrawingPadding(),
     ) {
+    val showStopBar = streaming || (reportState is ReportUiState.Generating)
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(
+            start = 14.dp, end = 14.dp, top = 12.dp,
+            bottom = if (showStopBar) 96.dp else 12.dp,
+        ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -249,11 +255,20 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         item { Spacer(Modifier.height(24.dp)) }
     }
 
+    if (showStopBar) {
+        StopAndGenerateBar(
+            generating = reportState is ReportUiState.Generating,
+            step = (reportState as? ReportUiState.Generating)?.step,
+            onClick = vm::stopAndGenerateReport,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    }
+
     SnackbarHost(
         hostState = snackbarHostState,
         modifier = Modifier
             .align(Alignment.BottomCenter)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = if (showStopBar) 92.dp else 12.dp),
     ) { data ->
         Snackbar(
             snackbarData = data,
@@ -491,20 +506,28 @@ private fun SettingsBar(
                 ),
                 modifier = Modifier.weight(1f),
             ) { Text("Save", fontWeight = FontWeight.Bold) }
-            Button(
-                onClick = { dismissKeyboard(); onToggle() },
-                border = if (streaming) BorderStroke(1.5.dp, Color.White) else null,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (streaming) Color.Black else HudColors.Cyan,
-                    contentColor = Color.White,
-                ),
-                modifier = Modifier.weight(1.4f),
-            ) {
-                Text(
-                    if (streaming) "Stop Live Streaming" else "Start Live Streaming",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                )
+            if (streaming) {
+                // Not a button: recording ends only with "Stop & Generate Report" at the bottom.
+                Box(
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .border(1.5.dp, HudColors.Cyan, RoundedCornerShape(20.dp))
+                        .padding(vertical = 10.dp, horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("Recording…", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Button(
+                    onClick = { dismissKeyboard(); onToggle() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = HudColors.Cyan,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier.weight(1.4f),
+                ) {
+                    Text("Start Live Streaming", color = Color.White, fontWeight = FontWeight.Bold)
+                }
             }
         }
     }
@@ -884,7 +907,7 @@ private fun ResetForNewDriveButton(enabled: Boolean, onClick: () -> Unit) {
         )
         if (!enabled) {
             Text(
-                "Stop Live Streaming to reset for a new drive.",
+                "End the recording with Stop & Generate Report at the bottom of the screen to reset.",
                 color = HudColors.TextMuted,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 6.dp),
@@ -991,8 +1014,7 @@ private fun DriveReportCard(
     onShare: (android.net.Uri) -> Unit,
 ) {
     val sessionStopped = session?.stopMs != null
-    // Usable while recording too: tapping it stops the recording, then generates.
-    val enabled = (streaming || sessionStopped) && state !is ReportUiState.Generating
+    val enabled = sessionStopped && state !is ReportUiState.Generating
     HudCard(title = "Drive Report") {
         Text(
             "Builds a report for one drive, start to stop: a map of the route with the section that needs the most " +
@@ -1003,29 +1025,32 @@ private fun DriveReportCard(
             fontSize = 12.sp,
         )
         Spacer(Modifier.height(10.dp))
-        Button(
-            onClick = onGenerate,
-            enabled = enabled,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = HudColors.Cyan,
-                contentColor = Color.White,
-                disabledContainerColor = Color(0xFF1A1A1A),
-                disabledContentColor = Color(0xFF8A94A6),
-            ),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                when (state) {
-                    is ReportUiState.Generating -> "Generating report…"
-                    else -> if (streaming) "Stop & Generate Report" else "Generate Report"
-                },
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-            )
+        // While recording this card has no button: the bottom bar is the only way to stop.
+        if (!streaming) {
+            Button(
+                onClick = onGenerate,
+                enabled = enabled,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = HudColors.Cyan,
+                    contentColor = Color.White,
+                    disabledContainerColor = Color(0xFF1A1A1A),
+                    disabledContentColor = Color(0xFF8A94A6),
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    when (state) {
+                        is ReportUiState.Generating -> "Generating report…"
+                        else -> "Generate Report"
+                    },
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
         Spacer(Modifier.height(8.dp))
         val status = when {
-            streaming -> "Recording, saved on this phone about every 30 s, and immediately when an incident is logged or the app leaves the screen. Tap to stop and generate this drive's report."
+            streaming -> "Recording, saved on this phone about every 30 s, and immediately when an incident is logged or the app leaves the screen. Use Stop & Generate Report at the bottom of the screen to end it."
             !sessionStopped -> "Start and stop a recording to generate its report."
             state is ReportUiState.Generating -> state.step
             state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}" +
@@ -1202,3 +1227,42 @@ private fun PhoneAndDishReadoutsPreview() {
 }
 
 private const val MAX_NAMED_DROPS = 12
+
+
+/** The only way to end a recording: stops it and generates the Drive Report. Blue, never red. */
+@Composable
+private fun StopAndGenerateBar(
+    generating: Boolean,
+    step: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(Color.Black)
+            .border(1.dp, HudColors.PanelBorder)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Button(
+            onClick = onClick,
+            enabled = !generating,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = HudColors.Cyan,
+                contentColor = Color.White,
+                disabledContainerColor = HudColors.Cyan,
+                disabledContentColor = Color.White,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+        ) {
+            Text(
+                if (generating) (step ?: "Generating report…") else "Stop & Generate Report",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+            )
+        }
+    }
+}
