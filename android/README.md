@@ -52,13 +52,15 @@ android/
 
 ## Build and install on the Pixel 10 (Windows)
 
+**Hardware for the live drive demo:** a Starlink Mini (current generation) dish, a car mount for it, a power adapter or cable that fits the dish's DC barrel-jack power port (12–48 V DC, 60 W), an Android phone (Pixel 10 used; the app needs Android 10 / API 29 or newer), and a Windows laptop running the QNX 8.0 VM. Details and the no-dish option are in the [top-level README](../README.md#hardware-for-the-live-drive-demo).
+
 ### 0. One-time phone setup
 1. On the Pixel 10, go to **Settings → About phone** and tap **Build number** 7 times.
 2. Go to **Settings → System → Developer options** and turn on **USB debugging**.
 3. Connect the phone with USB-C and accept the **Allow USB debugging?** prompt (tick "Always allow").
 
 ### 1a. Android Studio (easiest)
-1. **File → Open…** `C:\Users\pinar\starpulse-qnx\android`
+1. **File → Open…** the `android` folder of your clone, e.g. `%USERPROFILE%\starpulse-qnx\android`
 2. Let Gradle sync finish. Decline any "AGP Upgrade Assistant" prompt.
 3. Pick **Pixel 10** in the device dropdown and press **Run ▶**.
 
@@ -67,14 +69,14 @@ android/
 set "JAVA_HOME=C:\Program Files\Android\Android Studio\jbr"
 set "ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk"
 set "PATH=%JAVA_HOME%\bin;%ANDROID_HOME%\platform-tools;%PATH%"
-cd /d C:\Users\pinar\starpulse-qnx\android
+cd /d %USERPROFILE%\starpulse-qnx\android
 gradlew.bat assembleDebug
 adb devices
 adb install -r app\build\outputs\apk\debug\app-debug.apk
 adb shell am start -n com.starpulse.qnx/.MainActivity
 ```
 If Gradle reports `SDK location not found`, create `android\local.properties` containing
-`sdk.dir=C\:\\Users\\pinar\\AppData\\Local\\Android\\Sdk`. This file is git-ignored.
+the SDK path with escaped backslashes, e.g. `sdk.dir=C\:\\Users\\<you>\\AppData\\Local\\Android\\Sdk`. This file is git-ignored.
 
 ### Signing: one shared debug key
 Debug builds are signed with `android/keystore/starpulse-debug.jks`, a committed, **public, debug-only** key (passwords `android`, alias `androiddebugkey`; see `android/keystore/README.md`). APKs built in Android Studio, on the command line, or on another machine therefore share one signature and install over each other. Switching to it needs **one** uninstall of any older StarPulse build (`adb uninstall com.starpulse.qnx`), which also clears the app's saved settings and on-phone logs. Never use this key for a release build.

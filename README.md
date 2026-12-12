@@ -47,6 +47,18 @@ flowchart LR
 
 `starlink_rm` has been verified live on QNX 8.0.0 x86_64 with a real Starlink Mini (`mini1_panda_prod2`, firmware `2026.11.12.mr91205`). `vehicle_rm` and `outage_monitor` complete the dish → QNX → Pixel loop.
 
+### Hardware for the live drive demo
+
+To repeat the live drive demo, you need:
+
+- **A Starlink Mini (current generation) dish**, with an active service plan that allows use while moving. The dish used for this project is a first-generation Mini (it reports hardware version `mini1_panda_prod2`). Its Wi-Fi router is built into the dish, and the laptop and phone join that Wi-Fi. The dish answers status requests at `192.168.100.1:9200`.
+- **A car mount for the dish**, to hold it on the roof with a clear view of the sky.
+- **A power adapter or cable whose dish end fits the Starlink Mini's power port.** The current Starlink Mini takes power through a DC barrel jack, rated **12–48 V DC, 60 W** (average draw 25–40 W), and the kit includes a DC power cable and an AC power supply. To power it over USB-C instead, use Starlink's USB-C to Barrel Jack Cable Accessory with a **100 W USB Power Delivery (PD) source at 20 V / 5 A minimum**. (The newer Starlink Mini 2, announced in November 2026, uses USB-C at 60 W instead of the barrel jack.) Power figures: [Starlink Mini specifications](https://starlink.com/specifications?spec=5) and [How can I power my Starlink Mini?](https://starlink.com/support/article/a7fe6525-5356-a837-48e6-33df176cdbc5).
+- **An Android phone** (a Google Pixel 10 was used). The StarPulse app needs Android 10 (API 29) or newer, GPS and motion sensors, and Precise location permission. On-device Gemini Nano is optional: if it isn't available, the app labels its summaries as an on-device template.
+- **A Windows laptop running the QNX 8.0 VM** (QNX SDP 8.0, VirtualBox, Python 3). QNX 8.0 runs only inside the VirtualBox VM on the laptop; the car and the dish do not run QNX.
+
+**No dish? Run the QNX part without hardware.** This repository has no replay or simulation mode that feeds a recorded drive back into QNX, and the real drive captures are not published (they are git-ignored because they contain real locations). You can still build and run the QNX 8.0 stack in the VirtualBox VM and measure its real-time behavior: `jitter_bench` and `rt_path_bench` need no dish or phone (see [Static benchmark: `rt_path_bench`](#static-benchmark-rt_path_bench)). With no dish connected, `starlink_rm` publishes `{"connected":false,"status":"awaiting_live_dish",...}` instead of any placeholder data, and `vehicle_rm` reports `awaiting_pixel_telemetry` until the phone sends frames.
+
 ## Build & run (QNX SDP 8.0 + VirtualBox on Windows)
 
 ### Quick start: one double-click (Windows laptop)
@@ -58,7 +70,7 @@ Once the SDP, the VM (`mkqnximage`), VirtualBox, Python 3 and this repo are set 
 3. On the phone (same Wi-Fi), open StarPulse and tap **Start Live Streaming**. Leave the host field blank: the app finds the laptop by UDP broadcast on port 9203. Typing the IP still works as an override.
 4. Afterwards, **`scripts\windows\StopStarPulse.bat`** closes everything: the relay, the tunnel, the QNX services, and the QNX VM. Pass `-KeepVm` to leave the VM running.
 
-Paths default to `C:\Users\pinar\qnx800`, `C:\Users\pinar\qnx-vm` and `192.168.56.101`; override with e.g. `StartStarPulse.bat -SdpDir D:\qnx800 -VmDir D:\qnx-vm`. The manual steps below are the fallback and show what the launcher does.
+Paths default to `%USERPROFILE%\qnx800`, `%USERPROFILE%\qnx-vm` and `192.168.56.101`; override with e.g. `StartStarPulse.bat -SdpDir D:\qnx800 -VmDir D:\qnx-vm`. The manual steps below are the fallback and show what the launcher does.
 
 **VM disk full (`scp` fails in step 5 with `write remote "/tmp/starpulse/...": Failure`).** The QNX VM's `/data` partition is only 63 MB, and `/tmp` is a symlink to `/data/var/tmp`, so its contents survive VM reboots. On Dec 7, 2026 it filled up with a 33 MB `io-sock` crash dump in `/data/var/dumper` plus a 25 MB drive capture (`/tmp/starpulse_drive_capture.jsonl`). Step 5 of the launcher now cleans up before it deploys:
 - It copies the drive logs (`/tmp/starpulse_*.jsonl` and the rotated `/tmp/starpulse_drive_capture.jsonl.prev`) to `%USERPROFILE%\starpulse-logs\<yyyyMMdd_HHmmss>\` on the laptop after stopping the QNX services. It then deletes the capture and black box files (`starpulse_drive_capture.jsonl`, its `.prev`, `starpulse_blackbox.jsonl`) on the VM, and only when the laptop copy has the same size. `starpulse_drive_reports.jsonl` is backed up but always kept on the VM, because `outage_monitor` reloads the Drive Reports from it at startup and the laptop dashboard shows them. It only backs up log files that have data (larger than 0 bytes); empty 0 B files are left alone. `starpulse_drive_reports.jsonl` is also skipped when the newest copy under `%USERPROFILE%\starpulse-logs\` already has the same content (same size and same hash). The hash is `md5sum` on the VM if it is there, otherwise `cksum` (both are toybox commands on QNX 8.0), and the laptop computes the same hash for its copy. If the hash check fails or times out, the reports file is backed up. It first checks the log sizes, and stops the QNX services only if at least one log has data. If no log has data, it prints `No new drive logs on the VM; skipping backup.` and does not create a backup folder. It does this only when the services will be (re)started, by a deploy or by step 6 opening the tunnel window. If the tunnel window is already running and no deploy is needed, it leaves the logs alone.
@@ -77,7 +89,7 @@ Install [VirtualBox](https://www.virtualbox.org/) and make sure `VBoxManage` is 
 Open **Command Prompt (`cmd`)** and load the SDP environment (adjust the path if you installed it elsewhere):
 
 ```bat
-C:\Users\pinar\qnx800\qnxsdp-env.bat
+%USERPROFILE%\qnx800\qnxsdp-env.bat
 q++ -V
 ```
 
@@ -86,7 +98,7 @@ You should see the QNX 8.0 compiler targets, including `gcc_ntox86_64`.
 Build and boot the x86_64 VirtualBox image:
 
 ```bat
-mkdir C:\Users\pinar\qnx-vm && cd C:\Users\pinar\qnx-vm
+mkdir %USERPROFILE%\qnx-vm && cd /d %USERPROFILE%\qnx-vm
 mkqnximage --type=vbox --arch=x86_64 --build
 mkqnximage --run
 ```
@@ -94,7 +106,7 @@ mkqnximage --run
 In a second `cmd` window, load the SDP again, then:
 
 ```bat
-C:\Users\pinar\qnx800\qnxsdp-env.bat
+%USERPROFILE%\qnx800\qnxsdp-env.bat
 mkqnximage --getip
 ssh qnxuser@<that-ip>
 ```

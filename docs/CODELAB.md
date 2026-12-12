@@ -58,16 +58,28 @@ The rule baked into every process: if the dish or the phone hasn't produced a re
 | --- | --- |
 | QNX SDP 8.0 | Verified with GA8.0.6 on Windows. Load `qnxsdp-env.bat` (Windows) or `qnxsdp-env.sh` (Linux / macOS) from your SDP install. |
 | VirtualBox + `VBoxManage` on `PATH` | Default Windows path: `C:\Program Files\Oracle\VirtualBox`. |
-| This repository | Windows working copy used here: `C:\Users\pinar\starpulse-qnx`. |
+| This repository | Clone or unzip it anywhere, e.g. `%USERPROFILE%\starpulse-qnx`. |
 | A Starlink Mini on the same LAN | Local gRPC at `192.168.100.1:9200`. |
 | Optional: a Google Pixel 10 | For `/dev/vehicle`, the Camry-style speedometer, and the on-device black box. The QNX dish path works without it. |
+
+### Hardware for the live drive demo
+
+To repeat the live drive demo, you need:
+
+- **A Starlink Mini (current generation) dish**, with an active service plan that allows use while moving. The dish used for this project is a first-generation Mini (it reports hardware version `mini1_panda_prod2`). Its Wi-Fi router is built into the dish, and the laptop and phone join that Wi-Fi. The dish answers status requests at `192.168.100.1:9200`.
+- **A car mount for the dish**, to hold it on the roof with a clear view of the sky.
+- **A power adapter or cable whose dish end fits the Starlink Mini's power port.** The current Starlink Mini takes power through a DC barrel jack, rated **12–48 V DC, 60 W** (average draw 25–40 W), and the kit includes a DC power cable and an AC power supply. To power it over USB-C instead, use Starlink's USB-C to Barrel Jack Cable Accessory with a **100 W USB Power Delivery (PD) source at 20 V / 5 A minimum**. (The newer Starlink Mini 2, announced in November 2026, uses USB-C at 60 W instead of the barrel jack.) Power figures: [Starlink Mini specifications](https://starlink.com/specifications?spec=5) and [How can I power my Starlink Mini?](https://starlink.com/support/article/a7fe6525-5356-a837-48e6-33df176cdbc5).
+- **An Android phone** (a Google Pixel 10 was used). The StarPulse app needs Android 10 (API 29) or newer, GPS and motion sensors, and Precise location permission. On-device Gemini Nano is optional: if it isn't available, the app labels its summaries as an on-device template.
+- **A Windows laptop running the QNX 8.0 VM** (QNX SDP 8.0, VirtualBox, Python 3). QNX 8.0 runs only inside the VirtualBox VM on the laptop; the car and the dish do not run QNX.
+
+**No dish? Run the QNX part without hardware.** This repository has no replay or simulation mode that feeds a recorded drive back into QNX, and the real drive captures are not published (they are git-ignored because they contain real locations). You can still build and run the QNX 8.0 stack in the VirtualBox VM and measure its real-time behavior: `jitter_bench` and `rt_path_bench` need no dish or phone (see [Static benchmark: `rt_path_bench`](#static-benchmark-rt_path_bench)). With no dish connected, `starlink_rm` publishes `{"connected":false,"status":"awaiting_live_dish",...}` instead of any placeholder data, and `vehicle_rm` reports `awaiting_pixel_telemetry` until the phone sends frames.
 
 ### 1. Load the SDP and confirm the compiler
 
 On Windows, in **Command Prompt (`cmd`)** — adjust the path if you installed the SDP elsewhere:
 
 ```bat
-C:\Users\pinar\qnx800\qnxsdp-env.bat
+%USERPROFILE%\qnx800\qnxsdp-env.bat
 q++ -V
 ```
 
@@ -83,7 +95,7 @@ q++ -V
 ### 2. Build and boot a QNX 8.0 x86_64 VirtualBox VM
 
 ```bat
-mkdir C:\Users\pinar\qnx-vm && cd C:\Users\pinar\qnx-vm
+mkdir %USERPROFILE%\qnx-vm && cd /d %USERPROFILE%\qnx-vm
 mkqnximage --type=vbox --arch=x86_64 --build
 mkqnximage --run
 ```
@@ -91,7 +103,7 @@ mkqnximage --run
 In a second `cmd` window, load the SDP again and read the VM address:
 
 ```bat
-C:\Users\pinar\qnx800\qnxsdp-env.bat
+%USERPROFILE%\qnx800\qnxsdp-env.bat
 mkqnximage --getip
 ```
 
@@ -110,7 +122,7 @@ Those flags are the `Makefile`'s `SSH_OPTS`. Use `-o MACs=hmac-sha2-256`, not `-
 From the repository, with the SDP environment still loaded:
 
 ```bat
-cd C:\Users\pinar\starpulse-qnx
+cd %USERPROFILE%\starpulse-qnx
 make
 ```
 
@@ -397,7 +409,7 @@ Other flags: `--slow-samples 40` (250 ms samples), `--period-us 1000`, `--load-t
 
 Everything in this step (and the deploy plus tunnel from Steps 2 to 4) is automated by **`scripts\windows\StartStarPulse.bat`**. Join the laptop to the Starlink Wi-Fi, double-click it as your normal user, and it:
 
-1. loads `C:\Users\pinar\qnx800\qnxsdp-env.bat`;
+1. loads `%USERPROFILE%\qnx800\qnxsdp-env.bat`;
 2. checks `192.168.100.1:9200` and tells you to join the Starlink Wi-Fi if the dish does not answer;
 3. adds the firewall rules for UDP 9201, TCP 9202 and UDP 9203 and sets the Wi-Fi profile to Private, with one UAC prompt only if something is missing;
 4. starts the VM if needed (`VBoxManage startvm --type headless`, found via `VBoxManage list vms`, else `mkqnximage --run` in a new window through `scripts\windows\StarPulseVm.cmd`) and waits for ssh on `192.168.56.101`. If the VM is already running, it does not start it again, it just waits. `StarPulseVm.cmd` calls the SDP env script and `mkqnximage --run` with `call`, so a batch file that returns early cannot skip the next step, and it writes mkqnximage's exit code to a status file. If the VM clearly did not start (mkqnximage ended with an error, the VM window closed with no VM running, no VM process after 2 min, or no ssh after 4 min), the launcher closes the stale VM window and VM processes, starts the VM once more and waits again. Only if that retry fails does it stop with a clear message. While it waits it prints `VM booting... <m:ss> (usually 1-3 min)` about every 15 s;

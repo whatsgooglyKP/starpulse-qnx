@@ -1,6 +1,6 @@
 # StarPulse QNX — native QNX SDP 8.0 cross-compile (C++17, x86_64)
 # Load the SDP environment first (Windows):
-#   C:\Users\pinar\qnx800\qnxsdp-env.bat
+#   %USERPROFILE%\qnx800\qnxsdp-env.bat
 # Then:  make
 # Deploy: make deploy QNX_IP=<address from mkqnximage --getip>
 

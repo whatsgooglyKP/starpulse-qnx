@@ -24,8 +24,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$SdpDir = "C:\Users\pinar\qnx800",
-    [string]$VmDir = "C:\Users\pinar\qnx-vm",
+    [string]$SdpDir = (Join-Path $env:USERPROFILE "qnx800"),
+    [string]$VmDir = (Join-Path $env:USERPROFILE "qnx-vm"),
     [string]$RepoDir = "",
     [string]$QnxIp = "192.168.56.101",
     [string]$VmName = "",

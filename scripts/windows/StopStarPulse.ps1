@@ -18,7 +18,7 @@
 [CmdletBinding()]
 param(
     [string]$QnxIp = "192.168.56.101",
-    [string]$VmDir = "C:\Users\pinar\qnx-vm",
+    [string]$VmDir = (Join-Path $env:USERPROFILE "qnx-vm"),
     [string]$VmName = "",
     [switch]$KeepVm,
     # Legacy: the VM now powers off by default. Kept so an old "StopStarPulse.bat -PowerOffVm" still runs.
