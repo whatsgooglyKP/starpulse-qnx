@@ -91,6 +91,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -100,6 +101,7 @@
 #include <sys/dispatch.h>
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
+#include <sys/siginfo.h>
 #include <sys/syspage.h>
 
 #if defined(__QNX__) && !defined(STARPULSE_NO_SLOG2)
@@ -146,6 +148,11 @@ constexpr std::size_t kMaxReportBytes = 64 * 1024;      // per POST /reports bod
 constexpr std::size_t kReportsFileCompactBytes = 4ULL * 1024 * 1024;
 constexpr std::size_t kStatsWindow = 4096;
 constexpr std::size_t kMaxDeviceBytes = 64 * 1024;
+// Kernel-timeout budget for ONE device read() (a MsgSendv to starlink_rm / vehicle_rm).
+// 50 ms is a fifth of the 250 ms tick: a resource manager that accepts the request and
+// then stalls costs at most this much of one tick instead of blocking the loop forever.
+// Healthy reads take microseconds, so the budget never fires in normal operation.
+constexpr std::uint64_t kDeviceReadTimeoutNs = 50ULL * 1000ULL * 1000ULL;
 constexpr std::uint64_t kCaptureMaxBytes = 32ULL * 1024 * 1024;  // rotate to <path>.prev
 
 // ------------------------------------------------------------------ logging
@@ -198,6 +205,8 @@ struct Shared {
     std::deque<std::string> events;  // latest kMaxEvents JSON lines
     std::uint64_t event_count = 0;
     std::uint64_t blackbox_write_errors = 0;
+    std::uint64_t device_read_timeouts = 0;  // device reads cut off by the kernel timeout
+    bool mlockall_ok = false;                // mlockall(MCL_CURRENT | MCL_FUTURE) returned 0
     std::uint64_t tick_count = 0;
     std::uint64_t pulses_missed = 0;
     bool starlink_connected = false;
@@ -268,8 +277,22 @@ std::int64_t unix_ms() {
 
 // ------------------------------------------------------------------ device reads
 
+// Arm a one-shot kernel timeout on this thread's NEXT MsgSend*() (read() and close()
+// on a resource-manager fd each end in one). TimerTimeout() applies only to the very
+// next kernel call, so call this immediately before read()/close(), with nothing in
+// between. If arming fails we just proceed without a timeout (the old behaviour).
+void arm_device_timeout() {
+    struct sigevent ev;
+    std::memset(&ev, 0, sizeof(ev));
+    SIGEV_UNBLOCK_INIT(&ev);
+    std::uint64_t timeout_ns = kDeviceReadTimeoutNs;
+    (void)TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, &ev,
+                       &timeout_ns, nullptr);
+}
+
 // Read a whole resource-manager document: open -> read* -> close. On QNX
-// each call is a message to the owning resource manager.
+// each call is a message to the owning resource manager. Each read() is bounded by
+// kDeviceReadTimeoutNs (open() is not: it is several kernel calls).
 bool read_device(const std::string& path, std::string& out, std::string& err) {
     out.clear();
     const int fd = open(path.c_str(), O_RDONLY);
@@ -279,10 +302,21 @@ bool read_device(const std::string& path, std::string& out, std::string& err) {
     }
     char buf[4096];
     for (;;) {
+        arm_device_timeout();  // must stay the last thing before read()
         const ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0) {
-            if (errno == EINTR) continue;
-            err = std::strerror(errno);
+            const int rerr = errno;
+            if (rerr == EINTR) continue;
+            if (rerr == ETIMEDOUT) {
+                // Hung resource manager: report the device unavailable for this tick.
+                err = "read timed out (50 ms budget)";
+                pthread_mutex_lock(&g_mutex);
+                ++g_shared.device_read_timeouts;
+                pthread_mutex_unlock(&g_mutex);
+                arm_device_timeout();  // close() is a message to the same stalled server
+            } else {
+                err = std::strerror(rerr);
+            }
             close(fd);
             return false;
         }
@@ -972,6 +1006,8 @@ std::string metrics_json() {
     o += ",\"blackbox_path\":";
     js::append_escaped(o, g_cfg.log_path);
     o += ",\"blackbox_write_errors\":" + js::num_u64(s.blackbox_write_errors);
+    o += ",\"device_read_timeouts\":" + js::num_u64(s.device_read_timeouts);
+    o += ",\"mlockall\":" + std::string(s.mlockall_ok ? "true" : "false");
     o += ",\"capture_path\":";
     js::append_escaped(o, g_cfg.capture_path);
     o += ",\"capture_enabled\":" + std::string(g_cfg.capture_enabled && g_capture_fd >= 0 ? "true" : "false");
@@ -1508,6 +1544,19 @@ int main(int argc, char** argv) {
     const int policy = loop_sched.policy;
     const int cur_prio = loop_sched.priority;
 
+    // Lock current and future pages. Non-fatal: a failure (e.g. without the
+    // PROCMGR_AID_MEM_LOCK ability) is logged and the loop runs on regardless.
+    // On QNX SDP 8.0 the documented behaviour is that all memory is already locked
+    // and mlockall() always returns 0, so this states the intent explicitly.
+    bool mem_locked = false;
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) == 0) {
+        mem_locked = true;
+    } else {
+        const int merr = errno;
+        sp_log(true, "mlockall(MCL_CURRENT|MCL_FUTURE) failed (%s); continuing unlocked",
+               std::strerror(merr));
+    }
+
     // Register the pulse channel by name so starlink_rm can name_open() it
     // and send data-ready pulses. name_attach() creates the channel; if it
     // fails (e.g. no permission for /dev/name/local) fall back to a plain
@@ -1552,14 +1601,16 @@ int main(int argc, char** argv) {
     pthread_mutex_lock(&g_mutex);
     g_shared.sched_policy = policy;
     g_shared.sched_prio = cur_prio;
+    g_shared.mlockall_ok = mem_locked;
     g_shared.loop_sched = loop_sched;
     g_shared.chid = chid;
     g_shared.name_attached = named != nullptr;
     pthread_mutex_unlock(&g_mutex);
 
-    sp_log(false, "running: pulse every %ld ms on chid %d (%s prio %d), HTTP 0.0.0.0:%u, black box %s",
+    sp_log(false, "running: pulse every %ld ms on chid %d (%s prio %d), HTTP 0.0.0.0:%u, black box %s, mlockall %s",
          g_cfg.period_ms, chid, policy == SCHED_FIFO ? "SCHED_FIFO" : "non-FIFO", cur_prio,
-         static_cast<unsigned>(g_cfg.http_port), g_cfg.log_path.c_str());
+         static_cast<unsigned>(g_cfg.http_port), g_cfg.log_path.c_str(),
+         mem_locked ? "ok" : "failed");
     sp_log(false, "rt_loop thread %s; data-ready pulses %s",
            rt::describe(loop_sched).c_str(),
            named != nullptr ? "on (name \"starpulse_monitor\")" : "off");
