@@ -241,7 +241,7 @@ Delay = black-box incident `unix_ms` minus the dish `polled_at_unix_ms` of the f
 | Dec 7 afternoon | 49 | 49 | 14 / 144 / 327 ms |
 | Dec 7 night (whole capture) | 97 | 97 | 2 / 124 / 255 ms |
 
-This is the dish-poll-to-incident delay visible in the logs. It is within the design bound in section 4 for a link-quality change (poll period 500 ms + poll duration + one 250 ms tick), except it does not include time inside the dish before `polled_at`. It is not a measurement of user-traffic recovery.
+This is the dish-poll-to-incident delay visible in the logs. It is within the design bound in section 4 for a link-quality change (poll period 500 ms + poll duration + one 250 ms tick), except it does not include time inside the dish before `polled_at`. It is not a measurement of user-traffic recovery. Note that this 122–221 ms median detection delay is end-to-end pipeline latency, set by the dish poll interval and the 250 ms monitor tick, not RTOS scheduling jitter.
 
 The analyzer's "recovery to 80% of pre-drop downlink" is often 0 ms, because the next sample is already at that level. It is not used here as a recovery result.
 

@@ -2,13 +2,27 @@
 
 A reproducible QNX 8.0 codelab for the [QNX Global Hackathon](https://qnx.devpost.com/) — Automotive & Mobility track.
 
-This is my first C++17 project on QNX 8.0. If I can mount two resource managers, fire a `SCHED_FIFO` timer pulse, and log a real Starlink Mini dropout from a moving car, you can too. Every command, flag, header, and number below comes from this repo and from a real QNX 8.0.0 x86_64 target — no synthetic telemetry, no placeholder metrics, no "sample output" I didn't actually measure.
+> [!TIP]
+> **10-minute judge path (no dish needed).** All of this runs in the QNX 8.0 VirtualBox VM with no Starlink dish and no phone. Full setup is in [Prerequisites](#prerequisites--qnx-sdp-80-environment-setup) and Steps 1–4 below.
+>
+> 1. **Build** on the Windows host with the SDP environment loaded, then deploy (see [Step 2 of the prerequisites](#2-build-and-boot-a-qnx-80-x86_64-virtualbox-vm) for the ssh flags and VM address):
+>    ```bat
+>    make
+>    make deploy QNX_IP=192.168.56.101
+>    ```
+> 2. **IPC round trip:** in the QNX shell, `cd /tmp/starpulse && on -u root ./jitter_bench`. Expect a `ClockCycles frequency` line and an `IPC round-trip  (MsgSend / MsgReceive / MsgReply)` block with `samples`, `min`, `p50`, `p95`, `p99` and `max` in µs, then a `Wakeup jitter` block. The verified run is in [Verified numbers](#verified-numbers-qnx-80-x86_64-virtualbox-target-sdp-ga806-10000-ipc-samples-sched_fifo-20); your VM will differ.
+> 3. **Real-time path:** `on -u root ./rt_path_bench --samples 2000` (about 25 s). Expect a table with one row per test (timer-pulse wake-up, pulse hand-off, `MsgSend/Reply round trip`, `/dev` reads, load comparison), columns `min avg p50 p99 p99.9 max` in µs and missed deadlines, then a `Notes:` section with the policy and priority each thread really ran at. The `/dev/starlink` and `/dev/vehicle` read rows are skipped unless those resource managers are running (Steps 2 and 3).
+> 4. **The 250 ms monitor loop:** `on -u root ./outage_monitor --ticks 40`. Expect a startup line `outage_monitor: running: pulse every 250 ms ... (SCHED_FIFO prio 18) ...`, about 10 s of 250 ms ticks, then the `/metrics` JSON on stdout (`tick_count`, `p50_us` / `p95_us` / `p99_us` / `max_us` tick jitter, `loop_latency`, `sched_policy`, `sched_priority`, `threads`), and exit. With no dish or phone, the device reads report the resource managers as unavailable; that is expected.
+>
+> Run as root (or with `on -u root`): without root, `SCHED_FIFO` is not granted and `jitter_bench` exits.
+
+This is my first C++17 project on QNX 8.0. If I can mount two resource managers, fire a `SCHED_FIFO` timer pulse, and log a real Starlink Mini dropout from a moving car, you can too. Every command, flag, header, and number below comes from this repo and from a real QNX 8.0 x86_64 target (QNX SDP 8.0, GA8.0.6 install) — no synthetic telemetry, no placeholder metrics, no "sample output" I didn't actually measure.
 
 **What you'll build.** A microkernel black box that fuses live Starlink Mini dish diagnostics with Pixel 10 vehicle motion, detects outages in real time, and records a zero-loss JSONL log through dead zones.
 
 **Time.** About 30–45 minutes once QNX SDP 8.0 and a target VM are installed. The first-time SDP + image build is longer; this guide assumes you can already load `qnxsdp-env` and boot a VM.
 
-**Target.** QNX SDP 8.0, `q++ -Vgcc_ntox86_64`, and a QNX 8.0.0 x86_64 VM. This lab was verified on VirtualBox at `192.168.56.101` (SDP GA8.0.6). `mkqnximage` also supports `--type=qemu`; the commands below use the VirtualBox path we actually ran.
+**Target.** QNX SDP 8.0 (GA8.0.6 install), `q++ -Vgcc_ntox86_64`, and a QNX 8.0 x86_64 target VM in VirtualBox at `192.168.56.101`. `mkqnximage` also supports `--type=qemu`; the commands below use the VirtualBox path we actually ran.
 
 **Why an RTOS matters here.** A moving vehicle doesn't get to retry a dropped packet in comfort. When a tree line, overpass, or roof-rack shadow knocks the dish, you need a scheduler that still wakes up on time, IPC that stays in the microseconds, and a log that `fsync`s the incident with the GPS pin that was current when it happened. That's what QNX 8.0 is for. Linux userspace can plot a chart. A Neutrino resource manager *is* the device.
 
@@ -31,7 +45,7 @@ flowchart TB
     HUD["Mission Control HUD<br/>http://127.0.0.1:9202/"]
   end
 
-  subgraph QNX["QNX 8.0.0 x86_64 VM — 192.168.56.101"]
+  subgraph QNX["QNX 8.0 x86_64 VM (SDP GA8.0.6) — 192.168.56.101"]
     SRM["starlink_rm<br/>/dev/starlink"]
     VRM["vehicle_rm<br/>/dev/vehicle"]
     OM["outage_monitor<br/>SCHED_FIFO priority 18<br/>250 ms timer pulse<br/>slogger2<br/>/tmp/starpulse_blackbox.jsonl<br/>/tmp/starpulse_drive_capture.jsonl<br/>HTTP :9202"]
@@ -174,7 +188,7 @@ cd /tmp/starpulse
 
 Optional: `./jitter_bench --samples 10000 --sleep-samples 5000`. Run as root (or `on -u root ./jitter_bench`); without it, `pthread_setschedparam(..., SCHED_FIFO, ...)` fails and the binary exits.
 
-### Verified numbers (QNX 8.0.0 x86_64 VirtualBox, 10,000 IPC samples, `SCHED_FIFO` 20)
+### Verified numbers (QNX 8.0 x86_64 VirtualBox target, SDP GA8.0.6, 10,000 IPC samples, `SCHED_FIFO` 20)
 
 Measured on this project's target on December 2, 2026, with `ClockCycles()`:
 
@@ -479,25 +493,25 @@ On December 3, 2026 we ran this exact stack in a car with the Mini on the roof r
 - Real packet-drop spikes of **10–35%** (the black box is for these, not for a driveway idle).
 - Offline / on-device incident logging when the link degraded (dead-zone and online triggers in the Hybrid Outage Engine, plus QNX-side JSONL).
 
-First public take: [StarPulse QNX Demo Take 1](https://youtube.com/shorts/3we-7P-H9sM).
+Demo video: https://www.youtube.com/watch?v=ptNX27NccoU
 
 ---
 
 ## Evidence of QNX 8.0 primitives
 
-A quick-reference for judges and learners. These are Neutrino APIs — not a POSIX subset you could rebuild unchanged on Linux. Line numbers are from this repository at the time this guide was written.
+A quick-reference for judges and learners. These are Neutrino APIs — not a POSIX subset you could rebuild unchanged on Linux. Line numbers refer to the current source in this repository.
 
 | Primitive | API | File (symbol / line) |
 | --- | --- | --- |
-| Cycle-accurate timestamps | `ClockCycles()`, `SYSPAGE_ENTRY(qtime)->cycles_per_sec` | `src/common/qnx_timing.hpp` (`now_cycles` L22, `cycles_per_sec` L18); used in `src/bench/jitter_bench.cpp`, `src/vehicle_rm/main.cpp` L214, `src/outage_monitor/main.cpp` L989 |
-| Resource manager: `/dev/starlink` | `dispatch_create`, `iofunc_func_init`, `iofunc_attr_init`, `resmgr_attach`, `dispatch_context_alloc`, `dispatch_block`, `dispatch_handler`, custom `io_read` + `MsgReply` + `_RESMGR_NOREPLY` | `src/starlink_rm/main.cpp` L274, L284, L290, L293, L241 |
-| Resource manager: `/dev/vehicle` | Same attach pattern on `/dev/vehicle`, plus a UDP ingest thread | `src/vehicle_rm/main.cpp` L561, L566, L571, L575, L505 |
+| Cycle-accurate timestamps | `ClockCycles()`, `SYSPAGE_ENTRY(qtime)->cycles_per_sec` | `src/common/qnx_timing.hpp` (`now_cycles` L22, `cycles_per_sec` L18); used in `src/bench/jitter_bench.cpp`, `src/vehicle_rm/main.cpp` L231, `src/outage_monitor/main.cpp` L1620 |
+| Resource manager: `/dev/starlink` | `dispatch_create`, `iofunc_func_init`, `iofunc_attr_init`, `resmgr_attach`, `dispatch_context_alloc`, `dispatch_block`, `dispatch_handler`, custom `io_read` + `MsgReply` + `_RESMGR_NOREPLY` | `src/starlink_rm/main.cpp` `dispatch_create` L379, `iofunc_func_init` L389, `iofunc_attr_init` L395, `resmgr_attach` L398, `dispatch_context_alloc` L408, `dispatch_block` L430, `dispatch_handler` L436, `io_read` L306 |
+| Resource manager: `/dev/vehicle` | Same attach pattern on `/dev/vehicle`, plus a UDP ingest thread | `src/vehicle_rm/main.cpp` `dispatch_create` L593, `iofunc_func_init` L598, `iofunc_attr_init` L603, `resmgr_attach` L607, `dispatch_context_alloc` L609, `dispatch_block` L630, `dispatch_handler` L635, `io_read` L499 |
 | Native IPC | `ChannelCreate`, `ConnectAttach(..., _NTO_SIDE_CHANNEL, ...)`, `MsgSend`, `MsgReceive`, `MsgReply`, `ConnectDetach`, `ChannelDestroy`; custom types above `_IO_MAX` | `src/bench/jitter_bench.cpp` L144, L151, L74, L92, L219; types in `src/common/ipc_protocol.hpp` L19–L25 |
 | Real-time scheduling | `SCHED_FIFO`, `PTHREAD_EXPLICIT_SCHED`, `pthread_setschedparam` (in `jitter_bench`); QNX-native `SchedSet()` / `SchedGet()` (`sched_curpriority`) and explicit-sched thread creation for the 20 / 19 / 18 / 12 / 10 bands | `src/bench/jitter_bench.cpp`; `src/common/rt_sched.hpp` (`set_self`, `self_sched`, `create_thread`); `src/vehicle_rm/main.cpp` (`udp_main`), `src/starlink_rm/main.cpp` (`poller_main`), `src/outage_monitor/main.cpp` (`main`, `writer_main`) |
 | Priority inheritance | `PTHREAD_PRIO_INHERIT` mutexes; channels without `_NTO_CHF_FIXED_PRIORITY` (client-driven inheritance for `/dev/starlink` and `/dev/vehicle`) | `src/common/rt_sched.hpp` (`init_pi_mutex`); `src/bench/rt_path_bench.cpp` (`rtt_server` measures it) |
 | Named channel + pulses | `name_attach`, `name_open`, `MsgSendPulse` (`kPulseDishSampleReady`), `MsgReceive` + `_IO_CONNECT` reply, `_PULSE_CODE_DISCONNECT`, `TimerTimeout` | `src/outage_monitor/main.cpp` (`main` loop), `src/starlink_rm/main.cpp` (`notify_monitor`), `src/common/ipc_protocol.hpp`, `src/bench/rt_path_bench.cpp` |
-| Timer pulses | `SIGEV_PULSE_INIT`, `timer_create(CLOCK_MONOTONIC)`, `timer_settime`, `MsgReceive` / `MsgReceivePulse`, `ClockPeriod`; pulse codes from `_PULSE_CODE_MINAVAIL` (`kPulseHeartbeat`, `kPulseDishSampleReady`) | `src/outage_monitor/main.cpp` (`main`); `src/bench/rt_path_bench.cpp` (`timer_pulse_test`); `src/common/ipc_protocol.hpp` |
-| System logging | `slog2_register`, `slog2c` (link `-lslog2`) | `src/outage_monitor/main.cpp` L122–L130, L150 |
+| Timer pulses | `SIGEV_PULSE_INIT`, `timer_create(CLOCK_MONOTONIC)`, `timer_settime`, `MsgReceive` (`outage_monitor` loop, L1581) / `MsgReceivePulse` (`rt_path_bench` timer tests), `ClockPeriod`; pulse codes from `_PULSE_CODE_MINAVAIL` (`kPulseHeartbeat`, `kPulseDishSampleReady`) | `src/outage_monitor/main.cpp` (`main`); `src/bench/rt_path_bench.cpp` (`timer_pulse_test`); `src/common/ipc_protocol.hpp` |
+| System logging | `slog2_register`, `slog2c` (link `-lslog2`) | `src/outage_monitor/main.cpp` `slog2_register` L165, `slog2c` L185 |
 | io-sock networking | `getaddrinfo`, non-blocking `connect` + `poll`, `TCP_NODELAY`, hand-written HTTP/2 + HPACK + gRPC / protobuf (link `-lsocket`) | `src/starlink_rm/starlink_grpc.cpp`, `src/starlink_rm/proto_wire.hpp` |
 
 Toolchain, again: `q++ -Vgcc_ntox86_64 -std=gnu++17 -D_QNX_SOURCE`. See the [`Makefile`](../Makefile).
