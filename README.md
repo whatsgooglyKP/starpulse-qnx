@@ -14,6 +14,8 @@
 
 The 122–221 ms detection delay is end-to-end pipeline latency (the dish poll interval plus the 250 ms monitor tick), not RTOS scheduling jitter.
 
+**About the "SCHED_FIFO JITTER" pill in the dashboard:** it shows real 250 ms tick jitter measured by `outage_monitor` (`|interval − 250 ms|`, recorded as `tick_jitter_us` and reported by `/metrics` as p50 and max jitter) while QNX runs inside a VirtualBox VM on a Windows laptop. We attribute its maximum mainly to host and VM scheduling, which is expected in a VM, rather than to bare-metal QNX; running on a bare-metal target would be the next step.
+
 **Why a deterministic RTOS:** `outage_monitor` reads the dish (`/dev/starlink`) and the phone's GPS (`/dev/vehicle`) on the same 250 ms `SCHED_FIFO` priority-18 tick. At 60 mph a car covers about 6.7 m per tick, so a late or jittery tick puts a drop on the wrong stretch of road.
 
 QNX SDP 8.0 (GA8.0.6 install) runs as a QNX 8.0 x86_64 target in a VirtualBox VM on a Windows laptop. GPS and speed come from the Pixel 10. The car and the dish do not run QNX.
