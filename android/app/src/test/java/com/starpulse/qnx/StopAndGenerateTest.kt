@@ -3,6 +3,7 @@ package com.starpulse.qnx
 import android.app.Application
 import android.content.Context
 import com.starpulse.qnx.ai.HybridOutageEngine
+import com.starpulse.qnx.data.SettingsStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,7 +17,10 @@ import org.robolectric.annotation.Config
 import java.io.File
 import java.lang.reflect.Modifier
 
-/** While recording, the only way to end it is Stop & Generate Report. */
+/**
+ * While recording, the only way to end it is the full-width "Stop And Generate Report"
+ * button (formerly the bottom "Stop & Generate Report" bar).
+ */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class StopAndGenerateTest {
@@ -65,5 +69,28 @@ class StopAndGenerateTest {
         // The drive is on disk as a finished session, whatever happens to the POST.
         val files = File(app().filesDir, "sessions").listFiles().orEmpty()
         assertTrue(files.any { it.name.startsWith(stopped.id ?: "missing") })
+    }
+    @Test
+    fun settingsSave_withoutSaveButton_persistsTypedHostAndKey() {
+        // The Save button is gone; the screen now calls the same saveSettings() when a
+        // field loses focus, on keyboard Done/Next, and before Start Live Streaming.
+        val vm = StarPulseViewModel(app())
+        vm.saveSettings(" 10.0.0.8 ", " test-key ")
+        val stored = SettingsStore(app()).settings.value
+        assertEquals("10.0.0.8", stored.qnxHost)
+        assertEquals("test-key", stored.cloudApiKey)
+        assertEquals("10.0.0.8", StarPulseViewModel(app()).settings.value.qnxHost)
+    }
+
+    @Test
+    fun stopAndGenerate_afterAutoSavedHost_endsSessionAndStartsReport() {
+        val vm = StarPulseViewModel(app())
+        vm.saveSettings("10.0.0.8", "")
+        vm.startStreaming()
+        vm.stopAndGenerateReport()
+        assertFalse(vm.streaming.value)
+        assertNotNull(vm.session.value!!.stopMs)
+        assertTrue(vm.reportState.value is ReportUiState.Generating)
+        assertEquals("10.0.0.8", vm.settings.value.qnxHost)
     }
 }

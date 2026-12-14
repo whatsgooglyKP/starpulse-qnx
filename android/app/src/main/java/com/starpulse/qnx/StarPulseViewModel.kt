@@ -495,7 +495,7 @@ class StarPulseViewModel(app: Application) : AndroidViewModel(app) {
      * unreachable QNX capture, road-name lookup, or map tile cannot hang the button.
      */
     /**
-     * The single "Stop & Generate Report" action. Stops the recording (the session is
+     * The single "Stop And Generate Report" action (the full-width record button while recording). Stops the recording (the session is
      * saved on the phone first) and runs [generateReport], including the POST to QNX. A
      * second tap while it runs is ignored. If the POST fails the drive and its report stay
      * saved on the phone with the bridge status shown, as before.

@@ -156,11 +156,12 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         onDispose { view.keepScreenOn = false }
     }
 
-    // Start only. While recording, the only way to end it is the bottom
-    // "Stop & Generate Report" button (no stop-only control anywhere).
+    // One full-width button: starts the recording, and while recording it reads
+    // "Stop And Generate Report" and runs the existing stop + report flow
+    // (no stop-only control anywhere).
     val onToggle: () -> Unit = {
         if (streaming) {
-            Unit
+            vm.stopAndGenerateReport()
         } else if (vm.vehicleStreamer.hasLocationPermission()) {
             vm.startStreaming()
         } else {
@@ -179,13 +180,10 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
             .background(HudColors.Background)
             .safeDrawingPadding(),
     ) {
-    val showStopBar = streaming || (reportState is ReportUiState.Generating)
+    val generating = reportState is ReportUiState.Generating
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = 14.dp, end = 14.dp, top = 12.dp,
-            bottom = if (showStopBar) 96.dp else 12.dp,
-        ),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -206,6 +204,8 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 permissionMessage = permissionMessage,
                 onSave = vm::saveSettings,
                 onToggle = onToggle,
+                generating = generating,
+                generatingStep = (reportState as? ReportUiState.Generating)?.step,
                 discoveryNote = discoveryNote,
                 findingLaptop = findingBridge,
                 onFindLaptop = vm::findBridgeNow,
@@ -255,20 +255,11 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
         item { Spacer(Modifier.height(24.dp)) }
     }
 
-    if (showStopBar) {
-        StopAndGenerateBar(
-            generating = reportState is ReportUiState.Generating,
-            step = (reportState as? ReportUiState.Generating)?.step,
-            onClick = vm::stopAndGenerateReport,
-            modifier = Modifier.align(Alignment.BottomCenter),
-        )
-    }
-
     SnackbarHost(
         hostState = snackbarHostState,
         modifier = Modifier
             .align(Alignment.BottomCenter)
-            .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = if (showStopBar) 92.dp else 12.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
     ) { data ->
         Snackbar(
             snackbarData = data,
@@ -403,6 +394,8 @@ private fun SettingsBar(
     permissionMessage: String?,
     onSave: (String, String) -> Unit,
     onToggle: () -> Unit,
+    generating: Boolean = false,
+    generatingStep: String? = null,
     discoveryNote: String? = null,
     findingLaptop: Boolean = false,
     onFindLaptop: () -> Unit = {},
@@ -423,7 +416,6 @@ private fun SettingsBar(
             lastSavedHost = settings.qnxHost
         }
     }
-    val dirty = host.trim() != settings.qnxHost || key.trim() != settings.cloudApiKey
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     var hostFocused by remember { mutableStateOf(false) }
@@ -438,6 +430,19 @@ private fun SettingsBar(
         keyboard?.hide()
         focusManager.clearFocus()
     }
+    // No Save button any more: a typed host IP or cloud key is saved when the field
+    // loses focus, when the keyboard's Done/Next is pressed, and when Start Live
+    // Streaming is tapped, through the same saveSettings() the Save button used.
+    fun commitSettings() {
+        if (host.trim() != settings.qnxHost || key.trim() != settings.cloudApiKey) onSave(host, key)
+    }
+    var hostWasFocused by remember { mutableStateOf(false) }
+    var keyWasFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(hostFocused, keyFocused) {
+        if ((hostWasFocused && !hostFocused) || (keyWasFocused && !keyFocused)) commitSettings()
+        hostWasFocused = hostFocused
+        keyWasFocused = keyFocused
+    }
 
     HudCard(title = "Target & Settings") {
         OutlinedTextField(
@@ -447,6 +452,7 @@ private fun SettingsBar(
             placeholder = { Text(SettingsStore.DEFAULT_HOST_HINT) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+            keyboardActions = KeyboardActions(onNext = { commitSettings() }),
             modifier = Modifier
                 .fillMaxWidth()
                 .onFocusChanged { hostFocused = it.isFocused },
@@ -459,7 +465,7 @@ private fun SettingsBar(
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { dismissKeyboard() }),
+            keyboardActions = KeyboardActions(onDone = { commitSettings(); dismissKeyboard() }),
             modifier = Modifier
                 .fillMaxWidth()
                 .onFocusChanged { keyFocused = it.isFocused },
@@ -486,7 +492,7 @@ private fun SettingsBar(
         Spacer(Modifier.height(8.dp))
         StandoutActionButton(
             label = if (findingLaptop) "Searching this Wi-Fi…" else "Find laptop on this Wi-Fi",
-            onClick = { dismissKeyboard(); onFindLaptop() },
+            onClick = { commitSettings(); dismissKeyboard(); onFindLaptop() },
             enabled = !findingLaptop,
             loading = findingLaptop,
             icon = FindLaptopIcon,
@@ -495,40 +501,36 @@ private fun SettingsBar(
             Text(it, color = HudColors.Amber, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
         Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(
-                onClick = { dismissKeyboard(); onSave(host, key) },
-                enabled = dirty,
-                border = BorderStroke(1.dp, if (dirty) HudColors.Cyan else HudColors.PanelBorder),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = Color.White,
-                    disabledContentColor = Color(0xFF8A94A6),
-                ),
-                modifier = Modifier.weight(1f),
-            ) { Text("Save", fontWeight = FontWeight.Bold) }
-            if (streaming) {
-                // Not a button: recording ends only with "Stop & Generate Report" at the bottom.
-                Box(
-                    modifier = Modifier
-                        .weight(1.4f)
-                        .border(1.5.dp, HudColors.Cyan, RoundedCornerShape(20.dp))
-                        .padding(vertical = 10.dp, horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("Recording…", color = Color.White, fontWeight = FontWeight.Bold)
+        // Full width of the card, like "Find laptop on this Wi-Fi". Keeps the default
+        // button height. Blue "Start Live Streaming"; while recording, white with black
+        // text reading "Stop And Generate Report". While the report builds it shows the
+        // progress step and ignores taps, as the removed bottom button did.
+        val recordingLook = streaming || generating
+        Button(
+            onClick = {
+                if (streaming) {
+                    dismissKeyboard()
+                    onToggle()
+                } else {
+                    commitSettings()
+                    dismissKeyboard()
+                    onToggle()
                 }
-            } else {
-                Button(
-                    onClick = { dismissKeyboard(); onToggle() },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = HudColors.Cyan,
-                        contentColor = Color.White,
-                    ),
-                    modifier = Modifier.weight(1.4f),
-                ) {
-                    Text("Start Live Streaming", color = Color.White, fontWeight = FontWeight.Bold)
-                }
-            }
+            },
+            enabled = !generating,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (recordingLook) Color.White else HudColors.Cyan,
+                contentColor = if (recordingLook) Color.Black else Color.White,
+                disabledContainerColor = Color.White,
+                disabledContentColor = Color.Black,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                recordButtonLabel(streaming, generating, generatingStep),
+                color = if (recordingLook) Color.Black else Color.White,
+                fontWeight = FontWeight.Bold,
+            )
         }
     }
 }
@@ -907,7 +909,7 @@ private fun ResetForNewDriveButton(enabled: Boolean, onClick: () -> Unit) {
         )
         if (!enabled) {
             Text(
-                "End the recording with Stop & Generate Report at the bottom of the screen to reset.",
+                "Tap Stop And Generate Report to end the recording, then you can reset.",
                 color = HudColors.TextMuted,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 6.dp),
@@ -1025,7 +1027,7 @@ private fun DriveReportCard(
             fontSize = 12.sp,
         )
         Spacer(Modifier.height(10.dp))
-        // While recording this card has no button: the bottom bar is the only way to stop.
+        // While recording this card has no button: the Stop And Generate Report button ends it.
         if (!streaming) {
             Button(
                 onClick = onGenerate,
@@ -1050,7 +1052,7 @@ private fun DriveReportCard(
         }
         Spacer(Modifier.height(8.dp))
         val status = when {
-            streaming -> "Recording, saved on this phone about every 30 s, and immediately when an incident is logged or the app leaves the screen. Use Stop & Generate Report at the bottom of the screen to end it."
+            streaming -> "Recording, saved on this phone about every 30 s, and immediately when an incident is logged or the app leaves the screen. Tap Stop And Generate Report to end it and build the report."
             !sessionStopped -> "Start and stop a recording to generate its report."
             state is ReportUiState.Generating -> state.step
             state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}" +
@@ -1229,40 +1231,13 @@ private fun PhoneAndDishReadoutsPreview() {
 private const val MAX_NAMED_DROPS = 12
 
 
-/** The only way to end a recording: stops it and generates the Drive Report. Blue, never red. */
-@Composable
-private fun StopAndGenerateBar(
-    generating: Boolean,
-    step: String?,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(Color.Black)
-            .border(1.dp, HudColors.PanelBorder)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-    ) {
-        Button(
-            onClick = onClick,
-            enabled = !generating,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = HudColors.Cyan,
-                contentColor = Color.White,
-                disabledContainerColor = HudColors.Cyan,
-                disabledContentColor = Color.White,
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp),
-        ) {
-            Text(
-                if (generating) (step ?: "Generating report…") else "Stop & Generate Report",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 17.sp,
-            )
-        }
-    }
+/**
+ * Label of the full-width record button in Target & Settings:
+ * "Start Live Streaming" when idle, "Stop And Generate Report" while recording,
+ * and the progress step while the Drive Report is being generated.
+ */
+internal fun recordButtonLabel(streaming: Boolean, generating: Boolean, step: String?): String = when {
+    generating -> step ?: "Generating report…"
+    streaming -> "Stop And Generate Report"
+    else -> "Start Live Streaming"
 }
