@@ -190,6 +190,8 @@ Optional: `./jitter_bench --samples 10000 --sleep-samples 5000`. Run as root (or
 
 ### Verified numbers (QNX 8.0 x86_64 VirtualBox target, SDP GA8.0.6, 10,000 IPC samples, `SCHED_FIFO` 20)
 
+> **Newer run:** on Dec 14, 2026, `jitter_bench` measured IPC round trip **p50 1.810 µs, p95 3.564 µs**, p99 118.766 µs, max 647.353 µs (10,000 samples). Measured Dec 14, 2026, parked, QNX SDP 8.0 (GA8.0.6) x86_64 in a VirtualBox VM on a Windows laptop (VirtualBox/Windows schedules the VM). See [docs/results/](results/README.md). The Dec 2 numbers below are kept as the earlier verified run.
+
 Measured on this project's target on December 2, 2026, with `ClockCycles()`:
 
 | IPC round-trip (`MsgSend` / `MsgReceive` / `MsgReply`) | Time |

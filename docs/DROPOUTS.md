@@ -57,8 +57,8 @@ What has been measured on the platform, none of it tied to a specific drop:
 
 | Measurement | Value | Source and limits |
 | --- | --- | --- |
-| `jitter_bench` IPC round trip | p50 3.59 µs, p95 4.39 µs, min 1.72 µs, 10k samples | `docs/CODELAB.md`; QNX 8.0 in a VirtualBox VM, car parked |
-| `rt_path_bench` table | not recorded yet (placeholder in the README) | n/m |
+| `jitter_bench` IPC round trip | p50 1.810 µs, p95 3.564 µs, p99 118.766 µs, min 1.767 µs, 10k samples (Dec 14, 2026; earlier Dec 2 run: p50 3.591 µs, p95 4.391 µs) | `docs/results/`; measured Dec 14, 2026, parked, QNX SDP 8.0 (GA8.0.6) x86_64 in a VirtualBox VM on a Windows laptop |
+| `rt_path_bench` table | `MsgSend`/`MsgReply` p50 1.49 µs, p99 31.88 µs; pulse hand-off FIFO 19 → 18 p50 24.49 µs; 250 ms timer pulse p50 2299.6 µs, p99 46600.1 µs, max 63534.7 µs, 0 missed (40 samples); server created at prio 10 ran at 18 while serving (priority inheritance) | `docs/results/2026-12-14_vm_benchmarks.txt`; Dec 14, 2026, parked, same VM. `/dev` read rows skipped (resource managers not running); load comparison skipped (`--skip-load`). Tails reflect host/VM scheduling |
 | `outage_monitor` tick jitter (header of the Mission Control dashboard) | p50 about 2.3 to 3.3 ms; max between about 49.8 ms and 195.8 ms in the frames I read | Screen recordings of the laptop dashboard, Dec 5. The max is far below the 250 ms period but not zero. Not tied to a drive. |
 | "QNX poll of dish" on the phone | single readouts of 21.6, 81.9, 110.8 and 181.3 ms | Individual frames of phone screen recordings. Not a distribution. |
 

@@ -1,0 +1,60 @@
+# StarPulse QNX — benchmark output, measured Dec 14, 2026, parked, QNX SDP 8.0 (GA8.0.6) x86_64 in a VirtualBox VM on a Windows laptop (VirtualBox/Windows schedules the VM).
+# Raw terminal output. Not drive data.
+# Omissions from the original: one startup note on the outage_monitor line, and the monitor JSON capture/report path fields.
+
+=== jitter_bench ===
+QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64
+StarPulse QNX — Day 1 determinism benchmark
+ClockCycles frequency : 1719346637 Hz
+SCHED_FIFO priority   : 20
+Warmup iterations     : 100 (discarded)
+
+IPC round-trip  (MsgSend / MsgReceive / MsgReply)
+  samples  10000
+  min      1.767 us
+  p50      1.810 us
+  p95      3.564 us
+  p99      118.766 us
+  max      647.353 us
+
+Wakeup jitter  (clock_nanosleep 1 ms, TIMER_ABSTIME)
+  samples  5000
+  min      0.278 us
+  p50      999.586 us
+  p95      1565.959 us
+  p99      16545.225 us
+  max      118865.268 us
+
+=== rt_path_bench --samples 2000 --skip-load (after VM reset + redeploy) ===
+rt_path_bench: timer pulse, 250 ms period (about 10 s) ...
+rt_path_bench: timer pulse, fast period ...
+rt_path_bench: pulse hand-off poller -> monitor ...
+rt_path_bench: MsgSend/Reply round trip ...
+rt_path_bench: /dev/starlink and /dev/vehicle reads ...
+
+StarPulse QNX rt_path_bench (QNX-in-VM numbers; VirtualBox/Windows schedules the VM)
+ClockCycles 1686738893 Hz | kernel tick (ClockPeriod) 1000 us | CPUs 2 | SCHED_FIFO granted
+All times in microseconds. 5 warm-up samples dropped per test.
+
+test                                              n       min       avg       p50       p99     p99.9       max missed
+----------------------------------------------------------------------------------------------------------------------
+timer pulse 250 ms  (outage_monitor loop)        40     914.8    5390.1    2299.6   46600.1   61841.3   63534.7      0
+timer pulse 1000 us  idle                      2000      0.04     477.4     475.0     983.6     997.6     998.5   2383
+pulse hand-off  FIFO 19 -> 18                  2000      2.41     29.31     24.49     140.4     253.6     267.1      -
+MsgSend/Reply round trip                       2000      1.47      2.73      1.49     31.88     136.6     268.8      -
+read /dev/starlink  open/read/close               -  skipped: No such file or directory (resource manager not running?)
+read /dev/vehicle  open/read/close                -  skipped: No such file or directory (resource manager not running?)
+
+Notes:
+  timer pulse 250 ms  (outage_monitor loop)    ran SCHED_FIFO 18
+  timer pulse 1000 us  idle                    ran SCHED_FIFO 18
+  pulse hand-off  FIFO 19 -> 18                ran SCHED_FIFO 18; sender ran SCHED_FIFO 19
+  MsgSend/Reply round trip                     ran SCHED_FIFO 18; server created at prio 10, ran at 18..18 while serving = client-driven priority inheritance
+  wake-up latency = run time - ideal timer expiry; missed = whole periods with no wake-up.
+  A latency floor near the kernel tick is timer granularity, not scheduling delay.
+
+=== outage_monitor --ticks 40 ===
+outage_monitor: io_writer thread SCHED_FIFO 12
+outage_monitor: running: pulse every 250 ms on chid 1 (SCHED_FIFO prio 18), HTTP 0.0.0.0:9202, black box /tmp/starpulse_blackbox.jsonl
+outage_monitor: rt_loop thread SCHED_FIFO 18; data-ready pulses on (name "starpulse_monitor")
+{"service":"starpulse_outage_monitor","tick_count":40,"period_ms":250,"p50_us":1056.297603,"p95_us":4869.456905,"p99_us":17127.76523,"max_us":24260.27432,"jitter_samples":39,"loop_latency":{"p50_us":198.0573291,"p95_us":494.3327349,"max_us":1610.429457,"samples":40},"pulses_missed":0,"starlink_connected":false,"vehicle_connected":false,"device_read_timeouts":0,"sched_policy":"SCHED_FIFO","sched_priority":18,"threads":[{"thread":"rt_loop","policy":"SCHED_FIFO","priority":18},{"thread":"io_writer","policy":"SCHED_FIFO","priority":12},{"thread":"http","policy":"SCHED_RR","priority":10}],"write_queue":{"depth":0,"peak":0,"max":256,"dropped":0},"cycles_per_sec":1686738893,"uptime_s":10.18}
