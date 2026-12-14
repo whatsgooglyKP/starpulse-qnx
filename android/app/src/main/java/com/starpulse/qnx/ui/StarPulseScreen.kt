@@ -210,6 +210,18 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 findingLaptop = findingBridge,
                 onFindLaptop = vm::findBridgeNow,
                 resetGeneration = liveResetGeneration,
+                reportHasData = hasReportData || session?.id != null,
+                session = session,
+                savedSessions = savedSessions,
+                onSelectSession = vm::selectSession,
+                reportState = reportState,
+                onGenerate = vm::generateReport,
+                onShare = { uri ->
+                    try {
+                        context.startActivity(vm.shareReport(uri))
+                    } catch (_: ActivityNotFoundException) {
+                    }
+                },
             )
         }
         item { PhoneReadoutsCard(streaming, vehicle, phoneCardTitle(context.contentResolver)) }
@@ -227,23 +239,6 @@ fun StarPulseScreen(vm: StarPulseViewModel) {
                 routeLog = routeLog,
                 incidentCount = incidents.size,
                 incidentsPath = vm.engine.incidentsFilePath(),
-            )
-        }
-        item {
-            DriveReportCard(
-                hasData = hasReportData || session?.id != null,
-                streaming = streaming,
-                session = session,
-                savedSessions = savedSessions,
-                onSelectSession = vm::selectSession,
-                state = reportState,
-                onGenerate = vm::generateReport,
-                onShare = { uri ->
-                    try {
-                        context.startActivity(vm.shareReport(uri))
-                    } catch (_: ActivityNotFoundException) {
-                    }
-                },
             )
         }
         item {
@@ -400,6 +395,13 @@ private fun SettingsBar(
     findingLaptop: Boolean = false,
     onFindLaptop: () -> Unit = {},
     resetGeneration: Int = 0,
+    reportHasData: Boolean = false,
+    session: RecordingSession? = null,
+    savedSessions: List<SessionInfo> = emptyList(),
+    onSelectSession: (String) -> Unit = {},
+    reportState: ReportUiState = ReportUiState.Idle,
+    onGenerate: () -> Unit = {},
+    onShare: (android.net.Uri) -> Unit = {},
 ) {
     var host by rememberSaveable { mutableStateOf(settings.qnxHost) }
     var key by rememberSaveable { mutableStateOf(settings.cloudApiKey) }
@@ -532,6 +534,19 @@ private fun SettingsBar(
                 fontWeight = FontWeight.Bold,
             )
         }
+        // Drive Report controls, moved here from the separate bottom Drive Report card.
+        // Same behaviour: Generate Report for the selected saved drive when not recording
+        // (hidden while recording), saved-drives picker, Share report, status and bridge note.
+        DriveReportControls(
+            hasData = reportHasData,
+            streaming = streaming,
+            session = session,
+            savedSessions = savedSessions,
+            onSelectSession = onSelectSession,
+            state = reportState,
+            onGenerate = onGenerate,
+            onShare = onShare,
+        )
     }
 }
 
@@ -1004,8 +1019,14 @@ private val FindLaptopIcon: ImageVector = ImageVector.Builder(
     }
 }.build()
 
+/**
+ * Drive Report controls shown inside the top Target & Settings card, under the full-width
+ * record button (no separate Drive Report card). No intro paragraph: only the Generate Report
+ * button (when not recording), short status lines, the saved-drives picker, Share report and
+ * the small attribution footer.
+ */
 @Composable
-private fun DriveReportCard(
+private fun DriveReportControls(
     hasData: Boolean,
     streaming: Boolean,
     session: RecordingSession?,
@@ -1017,92 +1038,96 @@ private fun DriveReportCard(
 ) {
     val sessionStopped = session?.stopMs != null
     val enabled = sessionStopped && state !is ReportUiState.Generating
-    HudCard(title = "Drive Report") {
-        Text(
-            "Builds a report for one drive, start to stop: a map of the route with the section that needs the most " +
-                "attention, plain-language findings, what to check on your next drive and where to test next. Uses the " +
-                "QNX outage_monitor capture when reachable, otherwise this phone's own log, which is saved about " +
-                "every 30 s, as each incident happens, at stop, and whenever the app leaves the screen, so it works offline and after the app closes.",
-            color = HudColors.TextMuted,
-            fontSize = 12.sp,
-        )
-        Spacer(Modifier.height(10.dp))
-        // While recording this card has no button: the Stop And Generate Report button ends it.
-        if (!streaming) {
-            Button(
-                onClick = onGenerate,
-                enabled = enabled,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = HudColors.Cyan,
-                    contentColor = Color.White,
-                    disabledContainerColor = Color(0xFF1A1A1A),
-                    disabledContentColor = Color(0xFF8A94A6),
-                ),
-                modifier = Modifier.fillMaxWidth(),
+    Spacer(Modifier.height(12.dp))
+    HorizontalDivider(color = HudColors.PanelBorder)
+    Spacer(Modifier.height(10.dp))
+    Text(
+        "DRIVE REPORT",
+        color = HudColors.Cyan,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 1.2.sp,
+    )
+    // While recording there is no Generate Report button: the Stop And Generate Report button ends it.
+    if (!streaming) {
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = onGenerate,
+            enabled = enabled,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = HudColors.Cyan,
+                contentColor = Color.White,
+                disabledContainerColor = Color(0xFF1A1A1A),
+                disabledContentColor = Color(0xFF8A94A6),
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                when (state) {
+                    is ReportUiState.Generating -> "Generating report…"
+                    else -> "Generate Report"
+                },
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+    // Short status lines only; the long "Builds a report…" intro and the
+    // "Recording, saved on this phone…" paragraph were removed.
+    val status: String? = when {
+        streaming -> if (state is ReportUiState.Generating) state.step else null
+        !sessionStopped -> "Start and stop a recording to generate its report."
+        state is ReportUiState.Generating -> state.step
+        state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}" +
+            (state.sourceNote?.let { "\n$it" } ?: "") +
+            (state.bridgeNote?.let { "\n$it" } ?: "")
+        state is ReportUiState.Failed -> state.message
+        !hasData -> "No phone data in this session; the report will use the QNX capture if it is reachable."
+        session?.recovered == true ->
+            "Ready: Recovered after app closed. This report ends at the last saved reading."
+        else -> "Ready: the report covers the selected recording, start to stop."
+    }
+    if (status != null) {
+        Spacer(Modifier.height(8.dp))
+        Text(status, color = HudColors.TextMuted, fontSize = 12.sp)
+    }
+    val choices = savedSessions.filter { it.stopMs != null }
+    if (!streaming && choices.size > 1) {
+        Spacer(Modifier.height(8.dp))
+        Text("Saved drives on this phone", color = HudColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        choices.forEach { info ->
+            val selected = info.id == session?.id
+            OutlinedButton(
+                onClick = { onSelectSession(info.id) },
+                border = BorderStroke(1.dp, if (selected) HudColors.Cyan else HudColors.PanelBorder),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
             ) {
                 Text(
-                    when (state) {
-                        is ReportUiState.Generating -> "Generating report…"
-                        else -> "Generate Report"
-                    },
+                    sessionLabel(info) + if (selected) "  ✓" else "",
                     color = Color.White,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
                 )
             }
         }
-        Spacer(Modifier.height(8.dp))
-        val status = when {
-            streaming -> "Recording, saved on this phone about every 30 s, and immediately when an incident is logged or the app leaves the screen. Tap Stop And Generate Report to end it and build the report."
-            !sessionStopped -> "Start and stop a recording to generate its report."
-            state is ReportUiState.Generating -> state.step
-            state is ReportUiState.Saved -> "Saved to Downloads/StarPulse/${state.pdfName} and ${state.jsonName}" +
-                (state.sourceNote?.let { "\n$it" } ?: "") +
-                (state.bridgeNote?.let { "\n$it" } ?: "")
-            state is ReportUiState.Failed -> state.message
-            !hasData -> "No phone data in this session; the report will use the QNX capture if it is reachable."
-            session?.recovered == true ->
-                "Ready: Recovered after app closed. This report ends at the last saved reading."
-            else -> "Ready: the report covers the selected recording, start to stop."
-        }
-        Text(status, color = HudColors.TextMuted, fontSize = 12.sp)
-        val choices = savedSessions.filter { it.stopMs != null }
-        if (!streaming && choices.size > 1) {
-            Spacer(Modifier.height(8.dp))
-            Text("Saved drives on this phone", color = HudColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            choices.forEach { info ->
-                val selected = info.id == session?.id
-                OutlinedButton(
-                    onClick = { onSelectSession(info.id) },
-                    border = BorderStroke(1.dp, if (selected) HudColors.Cyan else HudColors.PanelBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                ) {
-                    Text(
-                        sessionLabel(info) + if (selected) "  ✓" else "",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                    )
-                }
-            }
-        }
-        if (state is ReportUiState.Saved) {
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = { onShare(state.pdfUri) },
-                border = BorderStroke(1.dp, HudColors.Cyan),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("Share report", fontWeight = FontWeight.Bold, color = Color.White)
-            }
-        }
-        Text(
-            "Informational drive record — not an emergency or rescue service. Map data © OpenStreetMap contributors.",
-            color = HudColors.TextMuted,
-            fontSize = 10.sp,
-            modifier = Modifier.padding(top = 8.dp),
-        )
     }
+    if (state is ReportUiState.Saved) {
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = { onShare(state.pdfUri) },
+            border = BorderStroke(1.dp, HudColors.Cyan),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Share report", fontWeight = FontWeight.Bold, color = Color.White)
+        }
+    }
+    Text(
+        "Informational drive record — not an emergency or rescue service. Map data © OpenStreetMap contributors.",
+        color = HudColors.TextMuted,
+        fontSize = 10.sp,
+        modifier = Modifier.padding(top = 8.dp),
+    )
 }
 
 /** "Dec 5, 10:42 AM – 11:07 AM EST (25 min)" in the phone's time zone. */
