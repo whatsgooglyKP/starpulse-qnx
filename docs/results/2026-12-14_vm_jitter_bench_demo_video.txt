@@ -1,0 +1,27 @@
+# StarPulse QNX — jitter_bench output shown in the demo video. Run Dec 14, 2026, QNX SDP 8.0 (GA8.0.6) x86_64 in a VirtualBox VM on a Windows laptop (VirtualBox/Windows schedules the VM).
+# TRANSCRIBED FROM THE SCREEN CAPTURE of the terminal (demo video, scene 6), not copied from a saved log. Not drive data.
+# starlink_rm, vehicle_rm and outage_monitor were running during this run (pidin output shown on screen).
+
+# uname -a
+QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64
+# cd /tmp/starpulse && ./jitter_bench
+StarPulse QNX  —  Day 1 determinism benchmark
+ClockCycles frequency : 1686738893 Hz
+SCHED_FIFO priority   : 20
+Warmup iterations     : 100 (discarded)
+
+IPC round-trip  (MsgSend / MsgReceive / MsgReply)
+  samples  10000
+  min      1.809 us
+  p50      3.542 us
+  p95      3.774 us
+  p99      123.680 us
+  max      1056.294 us
+
+Wakeup jitter  (clock_nanosleep 1 ms, TIMER_ABSTIME)
+  samples  5000
+  min      0.080 us
+  p50      999.720 us
+  p95      2051.365 us
+  p99      5020.937 us
+  max      230354.200 us

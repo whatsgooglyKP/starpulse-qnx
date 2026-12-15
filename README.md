@@ -8,8 +8,8 @@
 
 | Headline result | Measured / designed | Where it's documented |
 | --- | --- | --- |
-| QNX native IPC round trip (`MsgSend` / `MsgReceive` / `MsgReply`, `jitter_bench`, 10,000 samples), Dec 14, 2026 | **p50 1.810 µs, p95 3.564 µs** (earlier Dec 2 run: p50 3.591 µs, p95 4.391 µs) | [Benchmark results](docs/results/README.md), [Codelab: verified numbers](docs/CODELAB.md#step-1--verify-deterministic-qnx-ipc-jitter_bench) |
-| Dish poll → QNX black-box incident delay, six recordings (Dec 5 and Dec 7) | median **122–221 ms** per recording; **every merged quality-drop run flagged** | [DROPOUTS.md §8.4](docs/DROPOUTS.md#84-detection-delay-previously-not-measured) |
+| QNX native IPC round trip (`MsgSend` / `MsgReceive` / `MsgReply`, `jitter_bench`, 10,000 samples), Dec 14, 2026 | **p50 1.810 µs, p95 3.564 µs** (Dec 14 demo-video run: p50 3.542 µs, p95 3.774 µs; earlier Dec 2 run: p50 3.591 µs, p95 4.391 µs) | [Benchmark results](docs/results/README.md), [Codelab: verified numbers](docs/CODELAB.md#step-1--verify-deterministic-qnx-ipc-jitter_bench) |
+| Dish poll → QNX black-box incident delay, tested on multiple real-time drives with the dish mounted to the roof of my car (Dec 5 and Dec 7) | median **122–221 ms** per recording; **every merged quality-drop run flagged** | [DROPOUTS.md §8.4](docs/DROPOUTS.md#84-detection-delay-previously-not-measured) |
 | Real-time services | three QNX services at `SCHED_FIFO` priorities 18–20: `vehicle_rm` 20 (`/dev/vehicle`), `starlink_rm` 19 (`/dev/starlink`), `outage_monitor` 18 (250 ms timer pulse) | [Real-time priority bands](#real-time-priority-bands) |
 
 **Benchmark run, Dec 14, 2026.** Measured Dec 14, 2026, parked, QNX SDP 8.0 (GA8.0.6) x86_64 in a VirtualBox VM on a Windows laptop (VirtualBox/Windows schedules the VM). Not drive data. Raw output and caveats: [docs/results/](docs/results/README.md).
@@ -17,6 +17,7 @@
 | Measurement | Result |
 | --- | --- |
 | `jitter_bench` IPC round trip, 10,000 samples | p50 **1.810 µs**, p95 **3.564 µs**, p99 118.766 µs, max 647.353 µs |
+| `jitter_bench` IPC round trip, 10,000 samples, demo-video run (transcribed from the screen capture) | min 1.809 µs, p50 3.542 µs, p95 3.774 µs, p99 123.680 µs, max 1056.294 µs |
 | `rt_path_bench` `MsgSend`/`MsgReply` round trip, 2,000 samples | p50 1.49 µs, p99 31.88 µs |
 | `rt_path_bench` pulse hand-off `SCHED_FIFO` 19 → 18, 2,000 samples | p50 24.49 µs |
 | `rt_path_bench` 250 ms timer pulse, 40 samples | p50 2299.6 µs, p99 46600.1 µs, max 63534.7 µs, missed 0 |

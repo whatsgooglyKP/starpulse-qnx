@@ -13,11 +13,14 @@ All times in microseconds (µs).
 | Measurement | Result |
 | --- | --- |
 | `jitter_bench` IPC round trip (`MsgSend` / `MsgReceive` / `MsgReply`), 10,000 samples, `SCHED_FIFO` 20 | min 1.767 · **p50 1.810** · **p95 3.564** · p99 118.766 · max 647.353 |
+| `jitter_bench` IPC round trip, 10,000 samples, `SCHED_FIFO` 20, demo-video run (transcribed from the screen capture) | min 1.809 · **p50 3.542** · **p95 3.774** · p99 123.680 · max 1056.294 |
 | `rt_path_bench` `MsgSend`/`MsgReply` round trip, 2,000 samples | min 1.47 · **p50 1.49** · p99 31.88 · max 268.8 |
 | `rt_path_bench` pulse hand-off `SCHED_FIFO` 19 → 18, 2,000 samples | min 2.41 · **p50 24.49** · p99 140.4 · max 267.1 |
 | `rt_path_bench` 250 ms timer pulse (the `outage_monitor` loop period), 40 samples | min 914.8 · **p50 2299.6** · p99 46600.1 · max 63534.7 · **missed 0** |
 | `outage_monitor --ticks 40` tick jitter (39 samples), `SCHED_FIFO` 18 | **p50 1056** · p95 4869 · p99 17128 · max 24260 · **pulses_missed 0** · **device_read_timeouts 0** |
 | `outage_monitor --ticks 40` loop latency (40 samples) | **p50 198** · p95 494 · max 1610 |
+
+A second `jitter_bench` run on Dec 14, 2026, in the same QNX SDP 8.0 VirtualBox VM, is the one shown in the demo video: min 1.809 µs, p50 3.542 µs, p95 3.774 µs, p99 123.680 µs, max 1056.294 µs (10,000 samples). That run was made with `starlink_rm`, `vehicle_rm` and `outage_monitor` running. Its numbers are transcribed from the screen capture, not copied from a saved log: [`2026-12-14_vm_jitter_bench_demo_video.txt`](2026-12-14_vm_jitter_bench_demo_video.txt).
 
 An earlier `jitter_bench` run on Dec 2, 2026 measured p50 3.591 µs, p95 4.391 µs (see [CODELAB.md](../CODELAB.md#step-1--verify-deterministic-qnx-ipc-jitter_bench)). The Dec 14 run above is the current headline.
 
