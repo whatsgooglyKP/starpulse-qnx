@@ -4,6 +4,8 @@
 
 **Demo video:** https://youtu.be/ii8VHKLe3Oo
 
+**Android app (APK):** [StarPulse-QNX.apk](https://github.com/whatsgooglyKP/starpulse-qnx/releases/download/v1.0/StarPulse-QNX.apk) from the [v1.0 release](https://github.com/whatsgooglyKP/starpulse-qnx/releases/tag/v1.0). Runs offline without the dish or the QNX VM.
+
 > **Note:** the video was recorded before a final UI change. In it, "Stop and Generate Report" is a separate bar at the bottom of the app. In the current app (commit 6af5907, Dec 14) it is one full-width button at the top: it reads "Start Live Streaming", and while a drive is recording the same button turns into "Stop And Generate Report". There is no stop-only control, so every drive ends with its report.
 
 [Codelab / tutorial](docs/CODELAB.md) · [Evidence of QNX Use](#evidence-of-qnx-use) · [Real-time priority bands](#real-time-priority-bands) · [Dropout analysis](docs/DROPOUTS.md)
