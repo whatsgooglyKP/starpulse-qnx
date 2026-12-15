@@ -495,7 +495,7 @@ On December 3, 2026 we ran this exact stack in a car with the Mini on the roof r
 - Real packet-drop spikes of **10–35%** (the black box is for these, not for a driveway idle).
 - Offline / on-device incident logging when the link degraded (dead-zone and online triggers in the Hybrid Outage Engine, plus QNX-side JSONL).
 
-Demo video: https://www.youtube.com/watch?v=ptNX27NccoU
+Demo video: https://youtu.be/ii8VHKLe3Oo
 
 ---
 
