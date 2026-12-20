@@ -1,0 +1,4 @@
+# StarPulse QNX — Host Python Scripts Dependency Manifest
+# Requires Python >= 3.11 (zoneinfo, unittest, socket, threading, statistics).
+# All host scripts and unit tests in scripts/ use the Python standard library only;
+# no external third-party packages are required.
